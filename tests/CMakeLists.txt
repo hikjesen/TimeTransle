@@ -1,0 +1,28 @@
+foreach(test IN ITEMS virtual_clock unity_adapter)
+  add_executable(${test}_tests ${test}_tests.cpp)
+  timetransle_set_project_warnings(${test}_tests)
+endforeach()
+target_link_libraries(virtual_clock_tests PRIVATE TimeTransle::Shared)
+target_link_libraries(unity_adapter_tests PRIVATE TimeTransle::UnityAdapter)
+add_test(NAME unit.virtual_clock COMMAND virtual_clock_tests)
+
+foreach(runtime IN ITEMS il2cpp mono)
+  add_library(fake_${runtime}_runtime SHARED fake_${runtime}_runtime.cpp)
+  timetransle_set_project_warnings(fake_${runtime}_runtime)
+  add_dependencies(unity_adapter_tests fake_${runtime}_runtime)
+endforeach()
+add_test(NAME unit.unity_adapter COMMAND unity_adapter_tests
+  "$<TARGET_FILE:fake_il2cpp_runtime>" "$<TARGET_FILE:fake_mono_runtime>")
+
+math(EXPR bits "${CMAKE_SIZEOF_VOID_P} * 8")
+add_executable(SpeedTarget${bits} speed_target.cpp)
+timetransle_set_project_warnings(SpeedTarget${bits})
+
+if(bits EQUAL 64)
+  add_executable(TimeTransleE2ETest64 e2e_speed_test.cpp)
+  target_link_libraries(TimeTransleE2ETest64 PRIVATE TimeTransle::Shared advapi32)
+  timetransle_set_project_warnings(TimeTransleE2ETest64)
+  add_dependencies(TimeTransleE2ETest64 SpeedTarget64 timetransle_hook)
+  add_test(NAME e2e.speed.x64 COMMAND TimeTransleE2ETest64 "$<TARGET_FILE:SpeedTarget64>" x64)
+  set_tests_properties(e2e.speed.x64 PROPERTIES TIMEOUT 20)
+endif()

@@ -1,97 +1,33 @@
-#include "timetransle/controller/application.hpp"
-
-#include <cstdint>
-#include <limits>
-#include <string_view>
-#include <utility>
-
+#include "app_window.hpp"
 #include <shellapi.h>
-#include <windows.h>
-
-#include "timetransle/protocol/error_code.hpp"
+#include <limits>
 
 namespace {
-
-[[nodiscard]] bool parse_decimal_u64(
-    const std::wstring_view text,
-    std::uint64_t& output) noexcept {
-    if (text.empty() || text.size() > 20) {
-        return false;
-    }
-    std::uint64_t value{};
-    for (const auto character : text) {
-        if (character < L'0' || character > L'9') {
-            return false;
-        }
-        const auto digit =
-            static_cast<std::uint64_t>(character - L'0');
-        if (value >
-            (std::numeric_limits<std::uint64_t>::max() - digit) /
-                10) {
-            return false;
-        }
-        value = value * 10 + digit;
-    }
-    output = value;
-    return true;
+bool parse_decimal(const wchar_t* text, std::uint64_t& value) {
+    if (*text < L'0' || *text > L'9') return false;
+    wchar_t* end{};
+    errno = 0;
+    value = std::wcstoull(text, &end, 10);
+    return *end == L'\0' && errno != ERANGE && value != 0;
+}
 }
 
-}  // namespace
-
-int APIENTRY wWinMain(
-    HINSTANCE instance,
-    HINSTANCE,
-    PWSTR,
-    int show_command) {
-    SetProcessDpiAwarenessContext(
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-
-    int argument_count{};
-    auto** const arguments =
-        CommandLineToArgvW(GetCommandLineW(), &argument_count);
-    if (arguments == nullptr) {
-        return static_cast<int>(
-            timetransle::protocol::ErrorCode::invalid_message);
+int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
+    using namespace timetransle::controller;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    int count{};
+    auto args = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (!args) return ERROR_INVALID_PARAMETER;
+    std::optional<TargetIdentity> target;
+    if (count == 4 && std::wstring_view(args[1]) == L"--elevated-target") {
+        std::uint64_t pid{}, creation{};
+        if (parse_decimal(args[2], pid) && pid <= std::numeric_limits<std::uint32_t>::max() &&
+            parse_decimal(args[3], creation)) target = {static_cast<std::uint32_t>(pid), creation};
     }
-
-    if (argument_count == 2 &&
-        std::wstring_view{arguments[1]} == L"--self-test") {
-        LocalFree(arguments);
-        return timetransle::controller::run_controller_self_test();
-    }
-
-    timetransle::controller::ControllerLaunchOptions options;
-    if (argument_count == 4 &&
-        std::wstring_view{arguments[1]} ==
-            L"--elevated-target") {
-        std::uint64_t process_id{};
-        std::uint64_t creation_time{};
-        if (!parse_decimal_u64(arguments[2], process_id) ||
-            process_id == 0 ||
-            process_id >
-                std::numeric_limits<std::uint32_t>::max() ||
-            !parse_decimal_u64(arguments[3], creation_time) ||
-            creation_time == 0) {
-            LocalFree(arguments);
-            return static_cast<int>(
-                timetransle::protocol::ErrorCode::invalid_message);
-        }
-        options.elevated_target =
-            timetransle::safety::ProcessIdentity{
-                .process_id =
-                    static_cast<std::uint32_t>(process_id),
-                .creation_time = creation_time,
-                .machine =
-                    timetransle::safety::MachineType::unknown,
-            };
-    } else if (argument_count != 1) {
-        LocalFree(arguments);
-        return static_cast<int>(
-            timetransle::protocol::ErrorCode::invalid_message);
-    }
-    LocalFree(arguments);
-    return timetransle::controller::run_controller(
-        instance,
-        show_command,
-        std::move(options));
+    LocalFree(args);
+    if (count != 1 && !target) return ERROR_INVALID_PARAMETER;
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return ERROR_DLL_INIT_FAILED;
+    const int result = AppWindow(instance, show_command, target).run();
+    CoUninitialize();
+    return result;
 }

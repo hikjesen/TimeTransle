@@ -1,7 +1,7 @@
 import {
   MAXIMUM_SPEED,
   MINIMUM_SPEED,
-} from '../../bridge/contracts';
+} from '../../bridge/bridge';
 
 export const DEGREES_PER_OCTAVE = 45;
 export const MINIMUM_ANGLE = -180;

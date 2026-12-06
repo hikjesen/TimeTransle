@@ -2,13 +2,13 @@ cmake_minimum_required(VERSION 3.28)
 
 project(
   TimeTransle
-  VERSION 0.1.5
-  DESCRIPTION "Safe local time virtualization for user-selected Windows desktop applications"
+  VERSION 0.2.0
+  DESCRIPTION "Local time virtualization for user-selected Windows desktop applications"
   LANGUAGES C CXX
 )
 
 if(NOT WIN32)
-  message(FATAL_ERROR "TimeTransle V1 supports Windows only.")
+  message(FATAL_ERROR "TimeTransle supports Windows only.")
 endif()
 
 set(CMAKE_C_STANDARD 17)
@@ -26,38 +26,29 @@ endif()
 
 option(
   TIMETRANSLE_FETCH_DEPENDENCIES
-  "Fetch the reviewed, revision-pinned third-party dependencies"
+  "Fetch pinned third-party dependencies"
   OFF
 )
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 include(CTest)
-include(BuildInfo)
 include(CompilerWarnings)
 include(Dependencies)
 
 timetransle_fetch_dependencies()
 
-add_subdirectory(src/common)
-add_subdirectory(src/protocol)
-add_subdirectory(src/virtual_clock)
-add_subdirectory(src/ipc)
-add_subdirectory(src/safety)
-add_subdirectory(src/controller_core)
-add_subdirectory(src/hook_core)
-add_subdirectory(src/checkpoint)
+add_subdirectory(src/shared)
 add_subdirectory(src/hook)
-add_subdirectory(src/injector)
-add_subdirectory(src/controller)
-add_subdirectory(src/test_app)
+
+if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+  add_subdirectory(src/injector32)
+endif()
+
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+  add_subdirectory(src/controller)
+endif()
 
 if(BUILD_TESTING)
-  add_subdirectory(tests/unit/common)
-  add_subdirectory(tests/unit/protocol)
-  add_subdirectory(tests/unit/virtual_clock)
-  add_subdirectory(tests/unit/hook_core)
-  add_subdirectory(tests/unit/ipc)
-  add_subdirectory(tests/unit/safety)
-  add_subdirectory(tests/unit/controller_core)
+  add_subdirectory(tests)
 endif()

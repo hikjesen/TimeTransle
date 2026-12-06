@@ -1,4 +1,4 @@
-#include "timetransle/controller/process_icon.hpp"
+#include "process_icon.hpp"
 
 #include <Windows.h>
 // The project compiles with WIN32_LEAN_AND_MEAN, which omits the OLE headers
@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cwctype>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -26,10 +27,8 @@ constexpr std::size_t maximum_data_url_length = 16'384;
 constexpr std::size_t maximum_png_bytes = 12'000;
 constexpr std::size_t bytes_per_pixel = 4;
 
-std::unordered_map<std::wstring, std::string>& icon_cache() {
-    static std::unordered_map<std::wstring, std::string> cache;
-    return cache;
-}
+std::mutex cache_mutex;
+std::unordered_map<std::wstring, std::string> cache;
 
 bool ensure_gdiplus_started() {
     static const bool started = [] {
@@ -321,21 +320,29 @@ private:
     return data_url;
 }
 
-}  // namespace
-
-std::string extract_process_icon_data_url(const std::wstring& image_path) {
-    auto& cache = icon_cache();
+std::wstring path_key(const std::wstring& image_path) {
     std::wstring cache_key;
     cache_key.reserve(image_path.size());
     for (const wchar_t character : image_path) {
         cache_key.push_back(
             static_cast<wchar_t>(towlower(character)));
     }
-    const auto cached = cache.find(cache_key);
+    return cache_key;
+}
+}  // namespace
+
+std::optional<std::string> cached_process_icon(const std::wstring& image_path) {
+    std::lock_guard lock(cache_mutex);
+    const auto cached = cache.find(path_key(image_path));
     if (cached != cache.end()) {
         return cached->second;
     }
 
+    return std::nullopt;
+}
+
+std::string extract_process_icon_data_url(const std::wstring& image_path) {
+    if (auto icon = cached_process_icon(image_path)) return *icon;
     SHFILEINFOW shell_info{};
     std::string data_url;
     if (SHGetFileInfoW(
@@ -348,7 +355,8 @@ std::string extract_process_icon_data_url(const std::wstring& image_path) {
         data_url = encode_icon_png_data_url(shell_info.hIcon);
         DestroyIcon(shell_info.hIcon);
     }
-    cache.emplace(std::move(cache_key), data_url);
+    std::lock_guard lock(cache_mutex);
+    cache.emplace(path_key(image_path), data_url);
     return data_url;
 }
 

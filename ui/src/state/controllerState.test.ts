@@ -1,340 +1,85 @@
 import { describe, expect, it } from 'vitest';
+import { DEFAULT_SETTINGS, type StatusMessage, type ProcessSummary } from '../bridge/bridge';
+import { bindShortcut, controllerReducer as reduce, createInitialControllerState, selectPreset } from './controllerState';
 
-import {
-  controllerReducer,
-  createInitialControllerState,
-} from './controllerState';
+const initial = createInitialControllerState(false);
+const game: ProcessSummary = {
+  pid: 7, creationTime: '132400000000000007', arch: 'x64',
+  name: 'game.exe', windowTitle: 'Game', hasWindow: true, icon: '',
+};
+const status: StatusMessage = {
+  type: 'status', state: 'attached', target: game, speed: 1, paused: false,
+  runtime: 'generic', effect: 'applied', sleepScaling: false, error: null,
+};
 
-describe('controller reducer authority rules', () => {
-  it('keeps desired state separate from applied state', () => {
-    const initial = createInitialControllerState('target-1');
-    const desired = controllerReducer(initial, {
-      type: 'setDesiredSpeed',
-      speed: 0.5,
-      inFlight: true,
+describe('controller state', () => {
+  it('tracks connection, attachment, applied clock and detach', () => {
+    const connecting = reduce(initial, { ...status, state: 'attaching' });
+    expect(connecting).toMatchObject({ connected: true, sessionState: 'attaching', appliedSpeed: null });
+    const attached = reduce(connecting, {
+      ...status, speed: 2, paused: true, runtime: 'unityIl2Cpp', effect: 'degraded', sleepScaling: true,
     });
-
-    expect(desired.desiredSpeed).toBe(0.5);
-    expect(desired.appliedSpeed).toBeNull();
-    expect(desired.apply).toBe('inFlight');
+    expect(attached).toMatchObject({
+      sessionState: 'attached', target: game, desiredSpeed: 2, appliedSpeed: 2,
+      desiredPaused: true, appliedPaused: true, runtime: 'unityIl2Cpp', effect: 'degraded', sleepScaling: true,
+    });
+    expect(reduce(attached, { ...status, state: 'idle', target: null })).toMatchObject({
+      sessionState: 'idle', target: null, appliedSpeed: null, appliedPaused: null,
+    });
   });
 
-  it('ignores stale revisions and the wrong target generation', () => {
-    const initial = {
-      ...createInitialControllerState('target-1'),
-      controllerSessionId: 'controller-1',
-      lastAcceptedCommandSequence: 7,
-      lastClockRevision: 5,
-    };
-    const stale = controllerReducer(initial, {
-      type: 'speedApplied',
-      message: {
-        v: 1,
-        type: 'speedApplied',
-        controllerSessionId: 'controller-1',
-        uiEpoch: 'ui-1',
-        uiSequence: 8,
-        targetGeneration: 'target-1',
-        commandSequence: 7,
-        clockRevision: 6,
-        payload: {
-          configuredSpeed: 2,
-          effectiveSpeed: 2,
-          paused: false,
-          targetRuntime: 'unityMono',
-          timeBackend: 'unityMono',
-          effectState: 'applied',
-        },
-      },
-    });
-    const wrongTarget = controllerReducer(initial, {
-      type: 'targetExited',
-      targetGeneration: 'target-old',
-    });
-
-    expect(stale).toBe(initial);
-    expect(wrongTarget).toBe(initial);
+  it('merges late icons by PID without moving or adding processes', () => {
+    const processes = [game, { ...game, pid: 2, icon: 'old' }];
+    const listed = reduce(initial, { type: 'processList', processes });
+    const next = reduce(listed, { type: 'processIcons', icons: { '2': 'new', '9': 'gone' } });
+    expect(next.processes).toEqual([game, { ...processes[1], icon: 'new' }]);
+    expect(next.processes[0]).toBe(game);
+    expect(listed.processes[1]?.icon).toBe('old');
   });
 
-  it('tracks Unity pending, stalled, and applied states for one revision', () => {
-    const initial = {
-      ...createInitialControllerState('target-1'),
-      controllerSessionId: 'controller-1',
-      target: 'hooked' as const,
-      desiredSpeed: 2,
-    };
-    const pending = controllerReducer(initial, {
-      type: 'speedApplied',
-      message: {
-        v: 1,
-        type: 'speedApplied',
-        controllerSessionId: 'controller-1',
-        uiEpoch: 'ui-1',
-        uiSequence: 1,
-        targetGeneration: 'target-1',
-        commandSequence: 1,
-        clockRevision: 1,
-        payload: {
-          configuredSpeed: 2,
-          effectiveSpeed: 2,
-          paused: false,
-          targetRuntime: 'unityMono',
-          timeBackend: 'unityMono',
-          effectState: 'pending',
-        },
-      },
+  it('uses configured presets and restores the previous speed after acknowledgement', () => {
+    const attached = reduce(initial, { ...status, speed: 1.25 });
+    const configured = reduce(attached, {
+      type: 'settings', settings: { ...DEFAULT_SETTINGS, presets: [3, 4, 5] },
     });
-    const stalled = controllerReducer(pending, { type: 'markStalled' });
-    const applied = controllerReducer(stalled, {
-      type: 'speedApplied',
-      message: {
-        v: 1,
-        type: 'speedApplied',
-        controllerSessionId: 'controller-1',
-        uiEpoch: 'ui-1',
-        uiSequence: 1,
-        targetGeneration: 'target-1',
-        commandSequence: 1,
-        clockRevision: 1,
-        payload: {
-          configuredSpeed: 2,
-          effectiveSpeed: 2,
-          paused: false,
-          targetRuntime: 'unityMono',
-          timeBackend: 'unityMono',
-          effectState: 'applied',
-        },
-      },
-    });
-
-    expect(pending.apply).toBe('inFlight');
-    expect(stalled.apply).toBe('stalled');
-    expect(applied.apply).toBe('synced');
+    const first = selectPreset(configured, 'preset2');
+    expect(first).toEqual({ speed: 4, checkpoint: 1.25 });
+    const pending = reduce(configured, { type: 'setSpeed', ...first });
+    expect(pending.appliedSpeed).toBe(1.25);
+    const applied = reduce(pending, { ...status, speed: 4 });
+    const back = selectPreset(applied, 'preset2');
+    expect(back).toEqual({ speed: 1.25, checkpoint: null });
+    expect(reduce(applied, { type: 'setSpeed', ...back }).desiredSpeed).toBe(1.25);
+    expect(reduce(applied, { type: 'reset' }).speedCheckpoint).toBeNull();
+    expect(reduce(applied, { type: 'setSpeed', speed: 2 }).speedCheckpoint).toBeNull();
   });
 
-  it('marks a successful inspection ready for automatic connection', () => {
-    const selected = controllerReducer(
-      createInitialControllerState('initial-target'),
-      {
-        type: 'targetRequested',
-        targetGeneration: 'target-1',
-        process: {
-          processId: 42,
-          creationTime: '123456',
-          architecture: 'x64',
-          name: 'OrdinaryProgram.exe',
-          icon: '',
-        },
-      },
-    );
-    const ready = controllerReducer(selected, {
-      type: 'targetInspection',
-      errorText: null,
-      message: {
-        v: 1,
-        type: 'targetInspection',
-        controllerSessionId: 'controller-1',
-        uiEpoch: 'ui-1',
-        uiSequence: 2,
-        targetGeneration: 'target-1',
-        payload: {
-          result: 'ready',
-          error: null,
-          process: selected.selectedProcess!,
-        },
-      },
+  it('loads native defaults and updates step, Sleep and bindings', () => {
+    expect(initial.settings).toMatchObject({ presets: [1, 0.4, 2.5], stepMs: 16.67, sleepScaling: false });
+    const shortcuts = bindShortcut(initial.settings.shortcuts, 'step', {
+      modifiers: [0xc0], key: 0x70, label: '新标签',
     });
-
-    expect(selected.target).toBe('selected');
-    expect(ready.target).toBe('ready');
-    expect(ready.lastErrorCode).toBeNull();
+    expect(shortcuts.preset1).toBeNull();
+    expect(shortcuts.step?.key).toBe(0x70);
+    expect(shortcuts.toggleWindow).toBe(initial.settings.shortcuts.toggleWindow);
+    const settings = { ...DEFAULT_SETTINGS, shortcuts, stepMs: 20, sleepScaling: true };
+    expect(reduce(initial, { type: 'settings', settings })).toMatchObject({ settings, sleepScaling: true });
   });
 
-  it('offers elevation only for the integrity mismatch result', () => {
-    const selected = {
-      ...createInitialControllerState('target-1'),
-      selectedProcess: {
-        processId: 42,
-        creationTime: '123456',
-        architecture: 'x64' as const,
-        name: 'ElevatedProgram.exe',
-        icon: '',
-      },
-    };
-    const elevation = controllerReducer(selected, {
-      type: 'targetInspection',
-      errorText: null,
-      message: {
-        v: 1,
-        type: 'targetInspection',
-        controllerSessionId: 'controller-1',
-        uiEpoch: 'ui-1',
-        uiSequence: 2,
-        targetGeneration: 'target-1',
-        payload: {
-          result: 'elevationRequired',
-          error: 'INTEGRITY_MISMATCH',
-          process: selected.selectedProcess,
-        },
-      },
+  it('keeps the elevation target after cancellation and clears the notice on status', () => {
+    const gated = reduce(initial, { ...status, state: 'elevationRequired', error: 'ELEVATION_REQUIRED' });
+    const cancelled = reduce(gated, { type: 'elevationCancelled' });
+    expect(cancelled).toMatchObject({
+      sessionState: 'elevationRequired', target: game, notice: '已取消管理员权限请求。',
+      errorCode: 'ELEVATION_REQUIRED', errorText: '目标程序需要管理员权限。',
     });
-
-    expect(elevation.target).toBe('elevationRequired');
-    expect(elevation.lastErrorCode).toBe('INTEGRITY_MISMATCH');
+    expect(reduce(cancelled, status)).toMatchObject({ errorCode: null, errorText: null, notice: null });
   });
 
-  it('toggles to a special speed and restores the re-recorded checkpoint', () => {
-    const hooked = {
-      ...createInitialControllerState('target-1'),
-      target: 'hooked' as const,
-      desiredSpeed: 2,
-      desiredPaused: false,
-      appliedSpeed: 2,
-      appliedPaused: false,
-    };
-
-    const atPointFour = controllerReducer(hooked, {
-      type: 'shortcutToggleSpeed',
-      targetSpeed: 0.4,
-    });
-    expect(atPointFour.desiredSpeed).toBe(0.4);
-    expect(atPointFour.desiredPaused).toBe(false);
-    expect(atPointFour.speedCheckpoint).toBe(2);
-    expect(atPointFour.apply).toBe('inFlight');
-
-    const restored = controllerReducer(atPointFour, {
-      type: 'shortcutToggleSpeed',
-      targetSpeed: 0.4,
-    });
-    expect(restored.desiredSpeed).toBe(2);
-    expect(restored.speedCheckpoint).toBeNull();
-    expect(restored.apply).toBe('inFlight');
-
-    const reactivated = controllerReducer(restored, {
-      type: 'shortcutToggleSpeed',
-      targetSpeed: 0.4,
-    });
-    expect(reactivated.desiredSpeed).toBe(0.4);
-    expect(reactivated.speedCheckpoint).toBe(2);
-  });
-
-  it('discards the previous checkpoint when a different special speed is activated', () => {
-    const hooked = {
-      ...createInitialControllerState('target-1'),
-      target: 'hooked' as const,
-      desiredSpeed: 1.5,
-      desiredPaused: false,
-    };
-
-    const atTwoPointFive = controllerReducer(hooked, {
-      type: 'shortcutToggleSpeed',
-      targetSpeed: 2.5,
-    });
-    expect(atTwoPointFive.desiredSpeed).toBe(2.5);
-    expect(atTwoPointFive.speedCheckpoint).toBe(1.5);
-
-    const atOne = controllerReducer(atTwoPointFive, {
-      type: 'shortcutToggleSpeed',
-      targetSpeed: 1,
-    });
-    expect(atOne.desiredSpeed).toBe(1);
-    expect(atOne.speedCheckpoint).toBe(2.5);
-
-    const restored = controllerReducer(atOne, {
-      type: 'shortcutToggleSpeed',
-      targetSpeed: 1,
-    });
-    expect(restored.desiredSpeed).toBe(2.5);
-    expect(restored.speedCheckpoint).toBeNull();
-  });
-
-  it('unpauses when a shortcut activates or restores a speed', () => {
-    const paused = {
-      ...createInitialControllerState('target-1'),
-      target: 'hooked' as const,
-      desiredSpeed: 2,
-      desiredPaused: true,
-    };
-    const activated = controllerReducer(paused, {
-      type: 'shortcutToggleSpeed',
-      targetSpeed: 1,
-    });
-    expect(activated.desiredPaused).toBe(false);
-    expect(activated.speedCheckpoint).toBe(2);
-
-    const pausedAtOne = { ...activated, desiredSpeed: 1, desiredPaused: true };
-    const restored = controllerReducer(pausedAtOne, {
-      type: 'shortcutToggleSpeed',
-      targetSpeed: 1,
-    });
-    expect(restored.desiredPaused).toBe(false);
-    expect(restored.desiredSpeed).toBe(2);
-  });
-
-  it('no-ops at a natural special speed and while no target is hooked', () => {
-    const hookedAtPointFour = {
-      ...createInitialControllerState('target-1'),
-      target: 'hooked' as const,
-      desiredSpeed: 0.4,
-      desiredPaused: false,
-    };
-    expect(
-      controllerReducer(hookedAtPointFour, {
-        type: 'shortcutToggleSpeed',
-        targetSpeed: 0.4,
-      }),
-    ).toBe(hookedAtPointFour);
-
-    const idle = createInitialControllerState('target-1');
-    expect(
-      controllerReducer(idle, { type: 'shortcutToggleSpeed', targetSpeed: 1 }),
-    ).toBe(idle);
-  });
-
-  it('cancels the checkpoint on manual speed input', () => {
-    const temporarilySpecial = {
-      ...createInitialControllerState('target-1'),
-      target: 'hooked' as const,
-      desiredSpeed: 2.5,
-      desiredPaused: false,
-      speedCheckpoint: 1.5,
-    };
-    const manuallyChanged = controllerReducer(temporarilySpecial, {
-      type: 'setDesiredSpeed',
-      speed: 4,
-      inFlight: true,
-    });
-    expect(manuallyChanged.speedCheckpoint).toBeNull();
-  });
-
-  it('clears the shortcut checkpoint when the hook disconnects', () => {
-    const temporarilySpecial = {
-      ...createInitialControllerState('target-1'),
-      target: 'hooked' as const,
-      controllerSessionId: 'controller-1',
-      desiredSpeed: 1,
-      speedCheckpoint: 2,
-    };
-    const disconnected = controllerReducer(temporarilySpecial, {
-      type: 'statusReceived',
-      message: {
-        v: 1,
-        type: 'status',
-        controllerSessionId: 'controller-1',
-        uiEpoch: 'ui-1',
-        uiSequence: 4,
-        targetGeneration: 'target-1',
-        payload: {
-          status: 'hookUnknown',
-          target: {
-            processId: 42,
-            creationTime: '123456',
-          },
-          applied: null,
-        },
-      },
-    });
-
-    expect(disconnected.speedCheckpoint).toBeNull();
+  it('reports errors and target exit without showing an applied clock', () => {
+    const error = reduce(initial, { ...status, state: 'error', error: 'PIPE_DISCONNECTED' });
+    expect(error).toMatchObject({ errorText: '与目标程序的连接已断开。', appliedSpeed: null });
+    const exited = reduce(error, { ...status, state: 'exited', error: 'TARGET_EXITED' });
+    expect(exited).toMatchObject({ sessionState: 'exited', appliedPaused: null, errorText: '目标程序已退出。' });
   });
 });

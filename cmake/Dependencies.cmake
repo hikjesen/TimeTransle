@@ -4,25 +4,19 @@ set(
   TIMETRANSLE_MINHOOK_REVISION
   "c3fcafdc10146beb5919319d0683e44e3c30d537"
   CACHE STRING
-  "Reviewed MinHook v1.3.4 revision"
+  "Pinned MinHook v1.3.4 revision"
 )
 set(
   TIMETRANSLE_JSON_REVISION
   "65ee68451d8eb2b5f3a30b410476ab83deb3289b"
   CACHE STRING
-  "Reviewed nlohmann/json v3.12.0 revision"
-)
-set(
-  TIMETRANSLE_CATCH2_REVISION
-  "b8acae26b0453dad6250447ad32f6b0015b162ae"
-  CACHE STRING
-  "Reviewed Catch2 v3.15.0 revision"
+  "Pinned nlohmann/json v3.12.0 revision"
 )
 set(
   TIMETRANSLE_WEBVIEW2_SDK_VERSION
   "1.0.3856.49"
   CACHE STRING
-  "Reviewed Microsoft.Web.WebView2 SDK version"
+  "Pinned Microsoft.Web.WebView2 SDK version"
 )
 
 function(timetransle_fetch_dependencies)
@@ -48,6 +42,8 @@ function(timetransle_fetch_dependencies)
     GIT_TAG "${TIMETRANSLE_JSON_REVISION}"
     GIT_PROGRESS TRUE
   )
+  # MinHook 1.3.4 still declares pre-3.10 CMake policy compatibility.
+  set(CMAKE_POLICY_VERSION_MINIMUM 3.10)
   FetchContent_MakeAvailable(minhook nlohmann_json)
 
   if(CMAKE_SIZEOF_VOID_P EQUAL 8)

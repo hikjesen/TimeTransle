@@ -24,14 +24,14 @@
     {
       "name": "windows-x64",
       "displayName": "Windows x64",
-      "description": "Configure the x64 Controller, Injector, Hook and TestApp build tree.",
+      "description": "Configure the x64 controller, hook and tests build tree.",
       "inherits": "windows-base",
       "architecture": "x64"
     },
     {
       "name": "windows-x86",
       "displayName": "Windows x86",
-      "description": "Configure the Win32 Injector, Hook and TestApp build tree.",
+      "description": "Configure the Win32 helper, hook and tests build tree.",
       "inherits": "windows-base",
       "architecture": "Win32"
     }

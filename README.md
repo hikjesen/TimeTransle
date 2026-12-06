@@ -1,67 +1,36 @@
-# TimeTransle
+# TimeTransle v0.2.0
 
-Windows 本地程序时间控制器，以及通用即时存读档的原生 MVP。
+TimeTransle 在 x64 Windows 上控制所选桌面程序的时间流速。可在 0.05× 到 8× 之间调速、暂停和单步推进。关闭控制器或断开连接后，目标恢复正常速度。
 
-> **当前状态：待用户验收、待用户审阅的技术原型。** 此前记录的“通过”均为代理侧自测结果，不代表用户已经接受，也不代表真实游戏兼容性已经确认。本仓库按用户要求公开，供审阅当前实现。
+## 时间控制
 
-## 功能范围
+- 通用程序使用六个 Win32 时间 API：`QueryPerformanceCounter`、`GetTickCount64`、`GetTickCount`、`timeGetTime`、`GetSystemTimeAsFileTime` 和 `GetSystemTimePreciseAsFileTime`。两个 FILETIME 接口共享虚拟系统时间。
+- 通用程序可开启 `Sleep` / `SleepEx` 等待时间缩放，默认关闭。开启后，暂停期间的有限等待可以由单步操作唤醒。
+- Unity Mono 和 IL2CPP 通过 `Time.timeScale` 和 `Time.deltaTime` 应用倍率，保留游戏设定的时间比例。暂停时单步放行一个有效帧。
 
-- 对用户选择的 x86/WOW64 或 x64 程序提供 Win32 时间倍率控制：`0.05×–8.0×` 和暂停。
-- Controller 使用 Win32、WebView2 和 React，原生组件包括 Injector32/64、Hook32/64、命名管道与虚拟时钟。
-- 检查点原型限 **Windows x86、D3D9、DirectSound、单逻辑与渲染线程**，从 Controller 启动目标并在应用入口运行前接管。
-- 一个同进程内存槽，支持跨关卡读取；恢复内存、执行上下文、图形资源内容与声音状态，保留读取前的倍率和暂停设置。
+控制器使用 Win32、WebView2 和 React。x64 控制器通过命名管道与目标进程内对应位数的 Hook 通信，x86 目标另用 32 位辅助程序。运行时需要 Microsoft Edge WebView2 Runtime。
 
-后附加检查点、x64 存档、其他图形接口、多应用线程、文件回滚及退出后的持久读取不属于本轮实现范围。东方永夜抄、Deltarune、以撒的结合尚未验证。
+## 默认全局快捷键
 
-## 使用原型
+按住反引号键（<kbd>`</kbd>）再按下表中的键。快捷键、预设倍率和单步时长均可在设置中调整。
 
-完成构建和文件收集后，运行 `out/checkpoint-mvp/TimeTransleController.exe`：
-
-1. 点“选择 → 启动程序…”，选择同目录 `TimeTransleCheckpointFixture32.exe`。
-2. 在 A 关暂停并保存，继续运行；测试窗口使用英文输入，按 N 切到 B 关。
-3. 设置当前倍率和暂停状态，通过按钮或快捷键读取，观察 A 关恢复。
-4. 继续后可用方向键移动、空格加分。关闭目标窗口后槽位清除。
-
-工具栏提供暂停、1×、保存、读取、选择。检查点仅在同一进程会话内有效。
-
-| 快捷键 | 操作 |
+| 键 | 操作 |
 | --- | --- |
-| 反引号 + F5 | 保存检查点 |
-| 反引号 + F9 | 读取检查点 |
-| 反引号 + F1 / F2 / F3 | 开关切换 1× / 0.4× / 2.5×，记忆并恢复之前的倍率 |
-| 反引号 + Esc | 显示或隐藏 Controller |
+| F1 / F2 / F3 | 应用预设 1 / 2 / 3，默认分别为 1×、0.4×、2.5× |
+| F4 | 暂停或继续 |
+| F6 | 暂停时单步，默认 16.67 ms |
+| Esc | 显示或隐藏控制器 |
 
-## 构建
+## 构建与测试
 
-需要 Windows、Visual Studio 2022 C++ Build Tools、MSVC x86/x64、Windows SDK、CMake 3.28+，以及 Node.js 24 / npm 11。运行 Controller 需要系统 WebView2 Runtime。
-
-先构建前端，再配置原生工程：
+需要 Visual Studio 2022 的 C++ 桌面工具和 Windows SDK、CMake 3.28+、Node.js 24+ 和 npm 11+。在仓库根目录运行：
 
 ```powershell
-npm ci --prefix ui
-npm run build --prefix ui
-
-cmake --preset windows-x86
-cmake --preset windows-x64
-
-cmake --build --preset windows-x86-release --target timetransle_hook timetransle_injector timetransle_checkpoint_fixture
-cmake --build --preset windows-x64-release --target timetransle_controller timetransle_hook timetransle_injector
-
-powershell.exe -NoProfile -File scripts/package-checkpoint.ps1
+npm.cmd ci --prefix ui
+.\scripts\build-all.ps1 -Configuration Debug
+.\scripts\test-all.ps1 -Configuration Debug
 ```
 
-交付目录为 `out/checkpoint-mvp/`。文件收集脚本不会自动构建或运行测试。`out/`、依赖安装目录、本机工作记录和构建产物不提交到仓库；当前未发布 GitHub Release 二进制包。
+从 `out\build\windows-x64\bin\Debug\TimeTransleController.exe` 启动控制器。测试覆盖两种架构的虚拟时钟和 Unity 适配器，并由 x64 端到端测试程序对独立 x64 / x86 原生目标执行真实注入、4× 变速、Sleep 缩放、暂停微步进、断连自动恢复 1× 与二次重连验证。便携包由 `.\scripts\package.ps1` 生成到 `out\package`。
 
-## 记录与协作
-
-- [项目协作规则](agent.md)：MVP、优先复用、禁止哈希校验、禁止代理重复验收。
-- [检查点范围与实现说明](docs/checkpoint-mvp.md)。
-- [简短使用说明](docs/checkpoint-quickstart.md)。
-- [代理自测记录；用户验收待进行](docs/checkpoint-acceptance.md)。
-- [IPC 1.2](contracts/ipc-v1.md) 和 [WebView 命令](contracts/webview-v1.schema.json)。
-
-GitHub Actions 仅支持手动触发；本次公开推送不重新运行已通过的代理测试。用户验收与审阅状态单独记录。旧阶段文档与最新要求冲突时，以根目录 `agent.md` 和当前检查点范围为准。
-
-## 第三方来源
-
-保留原有版权、许可和引用记录，见 [依赖声明](NOTICE-THIRD-PARTY.md) 与 [检查点模块来源](third_party/checkpoint/NOTICE.md)。其中两个源码参考项目未见明确许可，Hourglass 的 GPL v2 原文随源码保留。本仓库未对全部代码声明统一开源许可证。
+即时存读档原型已归档到 `archive/checkpoint-mvp` 分支。`master` 维护 v0.2.0 时间控制架构。

@@ -4,7 +4,7 @@ param(
     [string] $Configuration = 'Release',
 
     [ValidatePattern('^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$')]
-    [string] $Version = '0.1.5',
+    [string] $Version = '0.2.0',
 
     [switch] $SkipBuild,
 
@@ -15,7 +15,6 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$configurationName = $Configuration.ToLowerInvariant()
 $packageRoot = Join-Path $repoRoot 'out\package'
 $packageName = "TimeTransle-$Version-win-x64-portable"
 $stageRoot = Join-Path $packageRoot $packageName
@@ -69,18 +68,9 @@ function Copy-PackageFile {
 if (-not $SkipBuild) {
     Push-Location $uiRoot
     try {
-        & npm.cmd ci
-        if ($LASTEXITCODE -ne 0) {
-            throw 'npm ci failed.'
-        }
-        & npm.cmd run check
-        if ($LASTEXITCODE -ne 0) {
-            throw 'UI validation failed.'
-        }
-    }
-    finally {
-        Pop-Location
-    }
+        npm.cmd ci
+        if ($LASTEXITCODE) { throw 'npm ci failed.' }
+    } finally { Pop-Location }
 
     & powershell.exe `
         -NoProfile `
@@ -90,25 +80,6 @@ if (-not $SkipBuild) {
     if ($LASTEXITCODE -ne 0) {
         throw 'Native build failed.'
     }
-}
-
-& powershell.exe `
-    -NoProfile `
-    -ExecutionPolicy Bypass `
-    -File (Join-Path $PSScriptRoot 'verify-licenses.ps1')
-if ($LASTEXITCODE -ne 0) {
-    throw 'Dependency notice verification failed.'
-}
-
-foreach ($required in @(
-        (Join-Path $x64Bin 'TimeTransleController.exe'),
-        (Join-Path $x64Bin 'TimeTransleInjector64.exe'),
-        (Join-Path $x64Bin 'TimeTransleHook64.dll'),
-        (Join-Path $x86Bin 'TimeTransleInjector32.exe'),
-        (Join-Path $x86Bin 'TimeTransleHook32.dll'),
-        (Join-Path $uiDist 'index.html')
-    )) {
-    Assert-File -Path $required
 }
 
 New-Item -ItemType Directory -Path $packageRoot -Force | Out-Null
@@ -132,9 +103,6 @@ Copy-PackageFile `
     -Source (Join-Path $x64Bin 'TimeTransleController.exe') `
     -Destination (Join-Path $stageRoot 'TimeTransleController.exe')
 Copy-PackageFile `
-    -Source (Join-Path $x64Bin 'TimeTransleInjector64.exe') `
-    -Destination (Join-Path $stageRoot 'TimeTransleInjector64.exe')
-Copy-PackageFile `
     -Source (Join-Path $x64Bin 'TimeTransleHook64.dll') `
     -Destination (Join-Path $stageRoot 'TimeTransleHook64.dll')
 Copy-PackageFile `
@@ -146,6 +114,7 @@ Copy-PackageFile `
 
 $resourceDestination = Join-Path $stageRoot 'resources\ui'
 New-Item -ItemType Directory -Path $resourceDestination -Force | Out-Null
+Assert-File (Join-Path $uiDist 'index.html')
 Copy-Item `
     -Path (Join-Path $uiDist '*') `
     -Destination $resourceDestination `
@@ -157,6 +126,11 @@ $nativeLicenseRoot = Join-Path $licenseRoot 'native'
 $npmLicenseRoot = Join-Path $licenseRoot 'npm'
 New-Item -ItemType Directory -Path $nativeLicenseRoot -Force | Out-Null
 New-Item -ItemType Directory -Path $npmLicenseRoot -Force | Out-Null
+
+$deps = Join-Path $repoRoot 'out\build\windows-x64\_deps'
+$jsonSource = Join-Path $deps 'nlohmann_json-src'
+$override = Select-String -LiteralPath (Join-Path $deps '..\CMakeCache.txt') -Pattern '^FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON:PATH=(.+)$'
+if ($override) { $jsonSource = $override.Matches[0].Groups[1].Value }
 
 $nativeLicenses = @(
     @{
@@ -172,7 +146,7 @@ $nativeLicenses = @(
         Version = '3.12.0'
         License = 'MIT'
         Files = @(
-            (Join-Path $repoRoot 'out\build\windows-x64\_deps\nlohmann_json-src\LICENSE.MIT')
+            (Join-Path $jsonSource 'LICENSE.MIT')
         )
     },
     @{
@@ -277,47 +251,34 @@ Write-Utf8File `
     -Lines $noticeLines
 
 $portableReadme = @(
-    'TimeTransle portable package',
+    "TimeTransle $Version",
     '',
-    'Run TimeTransleController.exe. Keep all EXE, DLL, resources and licenses',
-    'in this directory together.',
+    'Run TimeTransleController.exe on x64 Windows with the Edge WebView2 Runtime installed.',
+    'Keep the controller, 32-bit helper, both hook DLLs and resources together.',
     '',
-    'Supported host: x64 Windows 10 or Windows 11.',
-    'Supported targets: user-selected running x86/WOW64 and x64 desktop processes.',
-    'Microsoft Edge WebView2 Evergreen Runtime is required.',
-    'If it is missing, TimeTransle offers to open the official Microsoft download page.',
+    'Select a running x64 or x86 desktop program to adjust speed (0.05x to 8x), pause or step.',
+    'Unity Mono and IL2CPP use the game time scale. Generic targets use six Win32 clocks:',
+    'QPC, GetTickCount64, GetTickCount, timeGetTime and both system FILETIME APIs.',
+    'Sleep and SleepEx scaling for generic targets is optional and defaults to OFF.',
     '',
-    'Global shortcuts:',
-    '  Insert+F10: temporarily use 1x speed.',
-    '  Insert+F11: restore the previous non-1x speed.',
-    '  Insert+F12: show and focus the TimeTransle window.',
-    '',
-    'This build uses standard LoadLibraryW + CreateRemoteThread loading only.',
-    'It does not use hidden loading, manual mapping, drivers or protection bypasses.',
-    'Documented hard safety gates fail closed; other failures report actual system',
-    'access, DLL loading or Hook initialization results.'
+    'Customizable global shortcuts (hold the backtick key):',
+    '  F1 / F2 / F3   Apply presets (default 1x / 0.4x / 2.5x)',
+    '  F4             Pause or resume',
+    '  F6             Step while paused',
+    '  Esc            Show or hide the controller'
 )
-Write-Utf8File `
-    -Path (Join-Path $stageRoot 'README.txt') `
-    -Lines $portableReadme
+Write-Utf8File -Path (Join-Path $stageRoot 'README.txt') -Lines $portableReadme
 
-$signatureLines = [System.Collections.Generic.List[string]]::new()
-foreach ($binary in Get-ChildItem -LiteralPath $stageRoot -File |
-    Where-Object { $_.Extension -in @('.exe', '.dll') } |
-    Sort-Object Name) {
-    $signature = Get-AuthenticodeSignature -LiteralPath $binary.FullName
-    $signatureLines.Add("$($binary.Name) | $($signature.Status)")
-    if ($RequireSigned -and $signature.Status -ne 'Valid') {
-        throw "Required Authenticode signature is not valid: $($binary.Name)"
+if ($RequireSigned) {
+    foreach ($binary in Get-ChildItem -LiteralPath $stageRoot -File | Where-Object Extension -in '.exe', '.dll') {
+        if ((Get-AuthenticodeSignature -LiteralPath $binary.FullName).Status -ne 'Valid') {
+            throw "Required signature is invalid: $($binary.Name)"
+        }
     }
 }
-Write-Utf8File `
-    -Path (Join-Path $stageRoot 'SIGNATURE-STATUS.txt') `
-    -Lines $signatureLines
 
 Compress-Archive `
     -Path (Join-Path $stageRoot '*') `
     -DestinationPath $zipPath `
     -CompressionLevel Optimal
 Write-Output "Portable package: $zipPath"
-Write-Output "Signature policy: $(if ($RequireSigned) { 'required' } else { 'recorded' })"

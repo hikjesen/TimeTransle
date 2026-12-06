@@ -30,7 +30,10 @@ add_executable(
   timetransle_controller
   WIN32
     resources/timetransle.rc
-    src/application.cpp
+    src/app_window.cpp
+    src/hook_client.cpp
+    src/settings_store.cpp
+    src/shortcut_manager.cpp
     src/main.cpp
     src/process_icon.cpp
 )
@@ -43,16 +46,16 @@ set_target_properties(
 target_link_libraries(
   timetransle_controller
   PRIVATE
-    TimeTransle::ControllerCore
+    TimeTransle::Shared
+    nlohmann_json::nlohmann_json
     timetransle_webview2_loader
     advapi32
-    comdlg32
     gdiplus
     ole32
     shell32
     user32
-    version
 )
+target_compile_definitions(timetransle_controller PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(
   timetransle_controller
   PRIVATE
@@ -63,18 +66,17 @@ timetransle_set_project_warnings(timetransle_controller)
 
 set(_timetransle_ui_dist "${PROJECT_SOURCE_DIR}/ui/dist")
 if(EXISTS "${_timetransle_ui_dist}/index.html")
-  add_custom_command(
-    TARGET timetransle_controller
-    POST_BUILD
+  add_custom_target(timetransle_ui
     COMMAND
       "${CMAKE_COMMAND}" -E make_directory
       "$<TARGET_FILE_DIR:timetransle_controller>/resources/ui"
     COMMAND
-      "${CMAKE_COMMAND}" -E copy_directory
+      "${CMAKE_COMMAND}" -E copy_directory_if_different
       "${_timetransle_ui_dist}"
       "$<TARGET_FILE_DIR:timetransle_controller>/resources/ui"
     VERBATIM
   )
+  add_dependencies(timetransle_controller timetransle_ui)
 else()
   message(
     WARNING

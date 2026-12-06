@@ -1,44 +1,26 @@
 [CmdletBinding()]
-param(
-    [ValidateSet('Debug', 'Release')]
-    [string] $Configuration = 'Debug'
-)
+param([ValidateSet('Debug', 'Release')][string] $Configuration = 'Debug')
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$cmake = Join-Path $root 'out\tools\python\Scripts\cmake.exe'
+if (-not (Test-Path -LiteralPath $cmake)) { $cmake = 'cmake.exe' }
 
-$repoRoot = Split-Path -Parent $PSScriptRoot
-$cmake = Get-Command 'cmake' -ErrorAction SilentlyContinue
-if (-not $cmake) {
-    $localCMake = Join-Path $repoRoot 'out\tools\python\Scripts\cmake.exe'
-    if (Test-Path -LiteralPath $localCMake) {
-        $cmake = Get-Command $localCMake
-    }
-}
-
-if (-not $cmake) {
-    throw 'CMake is not available. Run scripts/bootstrap.ps1 for prerequisite diagnostics.'
-}
-
-$configurationName = $Configuration.ToLowerInvariant()
-
-Push-Location $repoRoot
+Push-Location (Join-Path $root 'ui')
 try {
-    foreach ($architecture in 'x64', 'x86') {
-        $configurePreset = "windows-$architecture"
-        $buildPreset = "$configurePreset-$configurationName"
+    npm.cmd run build
+    if ($LASTEXITCODE) { throw 'UI build failed.' }
+} finally { Pop-Location }
 
-        & $cmake.Source --preset $configurePreset
-        if ($LASTEXITCODE -ne 0) {
-            throw "CMake configure failed for $architecture."
-        }
-
-        & $cmake.Source --build --preset $buildPreset
-        if ($LASTEXITCODE -ne 0) {
-            throw "CMake build failed for $architecture."
-        }
+Push-Location $root
+try {
+    foreach ($preset in 'windows-x64', 'windows-x86') {
+        & $cmake --preset $preset
+        if ($LASTEXITCODE) { throw "Configure failed for $preset." }
+        & $cmake --build --preset "$preset-$($Configuration.ToLowerInvariant())"
+        if ($LASTEXITCODE) { throw "Build failed for $preset." }
     }
-}
-finally {
-    Pop-Location
-}
+    $x86 = "out\build\windows-x86\bin\$Configuration"
+    Copy-Item "$x86\TimeTransleInjector32.exe", "$x86\TimeTransleHook32.dll" "out\build\windows-x64\bin\$Configuration" -Force
+} finally { Pop-Location }
