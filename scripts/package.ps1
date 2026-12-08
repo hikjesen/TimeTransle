@@ -4,7 +4,7 @@ param(
     [string] $Configuration = 'Release',
 
     [ValidatePattern('^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$')]
-    [string] $Version = '0.2.0',
+    [string] $Version = '0.3.0',
 
     [switch] $SkipBuild,
 
@@ -121,6 +121,15 @@ Copy-Item `
     -Recurse `
     -Force
 
+$runtimeSource = Join-Path $repoRoot 'runtime'
+if (Test-Path -LiteralPath $runtimeSource -PathType Container) {
+    Copy-Item `
+        -Path $runtimeSource `
+        -Destination (Join-Path $stageRoot 'runtime') `
+        -Recurse `
+        -Force
+}
+
 $licenseRoot = Join-Path $stageRoot 'licenses'
 $nativeLicenseRoot = Join-Path $licenseRoot 'native'
 $npmLicenseRoot = Join-Path $licenseRoot 'npm'
@@ -161,6 +170,10 @@ $nativeLicenses = @(
 )
 
 $noticeRows = [System.Collections.Generic.List[string]]::new()
+if (Test-Path -LiteralPath $runtimeSource -PathType Container) {
+    $noticeRows.Add('DXVK 2.7.1 | zlib | https://github.com/doitsujin/dxvk')
+    $noticeRows.Add('Mesa3D (Lavapipe / llvmpipe) 26.3.1 | MIT | https://www.mesa3d.org/')
+}
 foreach ($dependency in $nativeLicenses) {
     $copiedNames = [System.Collections.Generic.List[string]]::new()
     foreach ($licenseFile in $dependency.Files) {
@@ -264,7 +277,9 @@ $portableReadme = @(
     'Customizable global shortcuts (hold the backtick key):',
     '  F1 / F2 / F3   Apply presets (default 1x / 0.4x / 2.5x)',
     '  F4             Pause or resume',
+    '  F5             Save state (software-renderer mode)',
     '  F6             Step while paused',
+    '  F9             Load state (software-renderer mode)',
     '  Esc            Show or hide the controller'
 )
 Write-Utf8File -Path (Join-Path $stageRoot 'README.txt') -Lines $portableReadme

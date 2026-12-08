@@ -4,6 +4,7 @@
 #include "timetransle/shared/log.hpp"
 #include <algorithm>
 #include <charconv>
+#include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
 
@@ -23,6 +24,7 @@ constexpr wchar_t webview2_download_page[] =
 constexpr UINT_PTR target_monitor_timer = 1;
 constexpr UINT target_monitor_period_ms = 250;
 constexpr UINT worker_update = WM_APP + 3;
+constexpr UINT pick_launch_executable = WM_APP + 4;
 constexpr int minimum_window_size = 320;
 constexpr int maximum_window_size = 440;
 struct CoTaskMemStringDeleter {
@@ -307,6 +309,9 @@ LRESULT AppWindow::handle_message(
         case worker_update:
             deliver_updates();
             return 0;
+        case pick_launch_executable:
+            launch_software({});
+            return 0;
         case shortcut_action_message:
             handle_shortcut(w_parameter);
             return 0;
@@ -327,6 +332,7 @@ LRESULT AppWindow::handle_message(
             scanner_.request_stop();
             if (scanner_.joinable()) scanner_.join();
             end_session(true);
+            if (launcher_.joinable()) launcher_.join();
             if (webview_controller_) webview_controller_->Close();
             PostQuitMessage(0);
             return 0;
@@ -628,12 +634,22 @@ void AppWindow::post_settings() {
 }
 
 void AppWindow::post_status() {
+    Json slots = Json::array();
+    for (std::size_t i = 0; i < savestate_view_.slots.size(); ++i) {
+        const auto& slot = savestate_view_.slots[i];
+        slots.push_back({{"index", i}, {"occupied", slot.occupied}, {"sizeMb", slot.size_mb},
+                         {"lastMs", slot.last_ms}, {"savedAt", slot.saved_at}});
+    }
     const auto runtime = status_.runtime == TargetRuntime::unity_mono ? "unityMono" :
                          status_.runtime == TargetRuntime::unity_il2cpp ? "unityIl2Cpp" : "generic";
     post({{"type", "status"}, {"state", state_}, {"target", target_ ? process_json(*target_) : Json(nullptr)},
           {"speed", status_.speed}, {"paused", status_.paused != 0},
           {"sleepScaling", state_ == "attached" ? status_.sleep_scaling != 0 : settings_.sleep_scaling},
           {"runtime", runtime}, {"effect", effect_name(status_.effect)},
+          {"savestateEnabled", status_.savestate_enabled != 0}, {"savestateReady", status_.savestate_ready != 0},
+          {"savestateBusy", savestate_view_.busy}, {"activeSlot", active_slot_}, {"slots", std::move(slots)},
+          {"savestateNotice", savestate_view_.notice.empty() ? Json(nullptr) : Json(savestate_view_.notice)},
+          {"savestateError", savestate_view_.error == ErrorCode::ok ? Json(nullptr) : Json(to_string(savestate_view_.error))},
           {"error", status_.error == ErrorCode::ok ? Json(nullptr) : Json(to_string(status_.error))}});
 }
 
@@ -662,6 +678,14 @@ void AppWindow::dispatch(const Json& message) {
         if (auto target = std::exchange(elevated_target_, std::nullopt)) attach(*target);
     } else if (type == "listProcesses") {
         request_scan();
+    } else if (type == "launchSoftware") {
+        auto path = message.value("path", std::string{});
+        // Show the modal dialog after the WebView2 callback returns.
+        if (path.empty()) PostMessageW(window_, pick_launch_executable, 0, 0);
+        else launch_software(std::move(path));
+    } else if (type == "selectSlot" || type == "saveState" || type == "loadState" || type == "clearSlot") {
+        const auto& slot = message.at("slot");
+        if (slot.is_number_unsigned()) handle_slot(type, slot.get<std::size_t>());
     } else if (type == "attach") {
         const auto& text = message.at("creationTime").get_ref<const std::string&>();
         std::uint64_t creation{};
@@ -714,7 +738,9 @@ void AppWindow::save_placement() {
 void AppWindow::handle_shortcut(size_t action) {
     if (action >= std::size(binding_fields)) return;
     const auto field = binding_fields[action];
-    if (field.member != &ShortcutBindings::toggleWindow) {
+    if (field.member == &ShortcutBindings::saveState || field.member == &ShortcutBindings::loadState) {
+        handle_slot(field.name, active_slot_);
+    } else if (field.member != &ShortcutBindings::toggleWindow) {
         post({{"type", "shortcutAction"}, {"action", field.name}});
     } else if (IsWindowVisible(window_) && !IsIconic(window_)) {
         ShowWindow(window_, SW_HIDE);
@@ -726,17 +752,68 @@ void AppWindow::handle_shortcut(size_t action) {
     }
 }
 
+void AppWindow::handle_slot(std::string_view action, std::size_t slot) {
+    if (slot >= SnapshotEngine::slot_count || !status_.savestate_enabled) return;
+    if (action == "selectSlot") {
+        active_slot_ = slot;
+        post_status();
+        return;
+    }
+    if (savestate_view_.busy || !status_.savestate_ready) return;
+    if (action == "saveState") client_.save_slot(slot);
+    else if (!savestate_view_.slots[slot].occupied) return;
+    else if (action == "loadState") client_.load_slot(slot);
+    else client_.clear_slot(slot);
+    savestate_view_.busy = true;
+    post_status();
+}
+
+void AppWindow::launch_software(std::string path) {
+    if (launcher_.joinable()) return;
+    if (path.empty()) {
+        std::wstring selected(32768, L'\0');
+        OPENFILENAMEW dialog{.lStructSize = sizeof(OPENFILENAMEW)};
+        dialog.hwndOwner = window_;
+        dialog.lpstrFilter = L"可执行程序 (*.exe)\0*.exe\0";
+        dialog.lpstrFile = selected.data();
+        dialog.nMaxFile = static_cast<DWORD>(selected.size());
+        dialog.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+        if (!GetOpenFileNameW(&dialog)) return;
+        path = utf8(selected.c_str());
+    }
+    end_session(true);
+    target_.reset();
+    settings_.last_launch_path = path;
+    if (!store_.save(settings_)) log_line("controller", "Cannot save launch path");
+    post_settings();
+    state_ = "attaching";
+    post_status();
+    launcher_ = std::jthread([this, path = std::move(path)](std::stop_token stop) {
+        const auto exe = executable_path();
+        auto result = exe ? launch_with_software_renderer(std::u8string(path.begin(), path.end()), exe->parent_path(), stop)
+                          : LaunchResult{.error = ErrorCode::launch_failed};
+        std::lock_guard lock(updates_mutex_);
+        launch_result_ = std::move(result);
+        PostMessageW(window_, worker_update, 0, 0);
+    });
+}
+
 void AppWindow::end_session(bool graceful) {
+    launcher_.request_stop();
     KillTimer(window_, target_monitor_timer);
     client_.stop(graceful);
     target_process_.reset();
     std::lock_guard lock(updates_mutex_);
     latest_status_.reset();
+    latest_savestate_.reset();
+    savestate_view_ = {};
+    active_slot_ = 0;
     status_ = {};
 }
 
 void AppWindow::attach(TargetIdentity identity) {
     end_session(true);
+    enable_savestate_ = identity.enable_savestate;
     target_process_.reset(OpenProcess(SYNCHRONIZE, FALSE, identity.pid));
     target_ = query_process(identity.pid);
     if (!target_ || target_->creation_time != identity.creation_time) {
@@ -764,9 +841,13 @@ void AppWindow::attach(TargetIdentity identity) {
     state_ = "attaching";
     post_status();
     if (target_process_.valid()) SetTimer(window_, target_monitor_timer, target_monitor_period_ms, nullptr);
-    client_.start(*target_, exe->parent_path(), settings_.sleep_scaling, [this](StatusPacket packet) {
+    client_.start(*target_, exe->parent_path(), settings_.sleep_scaling, enable_savestate_, [this](StatusPacket packet) {
         std::lock_guard lock(updates_mutex_);
         latest_status_ = packet;
+        PostMessageW(window_, worker_update, 0, 0);
+    }, [this](SavestateSnapshotView view) {
+        std::lock_guard lock(updates_mutex_);
+        latest_savestate_ = std::move(view);
         PostMessageW(window_, worker_update, 0, 0);
     });
 }
@@ -792,7 +873,8 @@ void AppWindow::relaunch_elevated() {
     if (state_ != "elevationRequired" || !target_) return;
     const auto exe = executable_path();
     if (!exe) return;
-    const auto args = L"--elevated-target " + std::to_wstring(target_->pid) + L" " +
+    const auto args = std::wstring(enable_savestate_ ? L"--elevated-savestate " : L"--elevated-target ") +
+                      std::to_wstring(target_->pid) + L" " +
                       std::to_wstring(target_->creation_time);
     SHELLEXECUTEINFOW launch{.cbSize = sizeof(SHELLEXECUTEINFOW)};
     launch.hwnd = window_;
@@ -864,12 +946,26 @@ void AppWindow::enqueue_scan(std::stop_token scan, Json message) {
 void AppWindow::deliver_updates() {
     std::deque<Json> messages;
     std::optional<StatusPacket> packet;
+    std::optional<SavestateSnapshotView> view;
+    std::optional<LaunchResult> launch;
     {
         std::lock_guard lock(updates_mutex_);
         messages.swap(scan_updates_);
         packet = std::exchange(latest_status_, std::nullopt);
+        view = std::exchange(latest_savestate_, std::nullopt);
+        launch = std::exchange(launch_result_, std::nullopt);
     }
+    if (view) savestate_view_ = std::move(*view);
     if (packet) apply_status(*packet);
+    else if (view) post_status();
+    if (launch) {
+        const bool cancelled = launcher_.get_stop_token().stop_requested();
+        launcher_.join();
+        if (!cancelled) {
+            if (launch->process) attach({launch->process->pid, launch->process->creation_time, true});
+            else apply_status({.error = launch->error});
+        }
+    }
     for (const auto& message : messages) post(message);
 }
 } // namespace timetransle::controller

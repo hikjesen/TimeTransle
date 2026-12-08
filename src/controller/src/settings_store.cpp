@@ -48,7 +48,8 @@ Json settings_to_json(const AppSettings& settings) {
         bindings[field.name] = combo ? Json(*combo) : Json(nullptr);
     }
     return {{"presets", settings.presets}, {"stepMs", settings.step_ms},
-            {"sleepScaling", settings.sleep_scaling}, {"shortcuts", std::move(bindings)}};
+            {"sleepScaling", settings.sleep_scaling}, {"shortcuts", std::move(bindings)},
+            {"lastLaunchPath", settings.last_launch_path}};
 }
 
 void apply_ui_settings(AppSettings& settings, const Json& json) {
@@ -61,6 +62,8 @@ void apply_ui_settings(AppSettings& settings, const Json& json) {
         settings.step_ms = std::clamp(step->get<double>(), 1.0, 1000.0);
     if (auto sleep = json.find("sleepScaling"); sleep != json.end() && sleep->is_boolean())
         settings.sleep_scaling = sleep->get<bool>();
+    if (auto path = json.find("lastLaunchPath"); path != json.end() && path->is_string())
+        settings.last_launch_path = path->get<std::string>();
     auto shortcuts = json.find("shortcuts");
     if (shortcuts == json.end() || !shortcuts->is_object()) return;
     for (auto field : binding_fields) {

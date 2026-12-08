@@ -45,10 +45,11 @@ public:
     [[nodiscard]] std::uint32_t read_time_get_time() const noexcept;
     [[nodiscard]] std::uint64_t read_file_time_100ns() const noexcept;
 
-    // One serialized writer owns all four mutators.
+    // One serialized writer owns all mutators.
     bool set_speed(double speed) noexcept;
     bool set_paused(bool paused) noexcept;
     bool step_ms(double ms) noexcept;
+    bool restore_virtual_qpc(std::int64_t virtual_qpc) noexcept;
     bool reset() noexcept;
 
 private:

@@ -56,14 +56,43 @@ describe('controller state', () => {
 
   it('loads native defaults and updates step, Sleep and bindings', () => {
     expect(initial.settings).toMatchObject({ presets: [1, 0.4, 2.5], stepMs: 16.67, sleepScaling: false });
+    expect(initial.settings).toMatchObject({
+      lastLaunchPath: '',
+      shortcuts: {
+        saveState: { modifiers: [0xc0], key: 0x74, label: '` + F5' },
+        loadState: { modifiers: [0xc0], key: 0x78, label: '` + F9' },
+      },
+    });
     const shortcuts = bindShortcut(initial.settings.shortcuts, 'step', {
       modifiers: [0xc0], key: 0x70, label: '新标签',
     });
     expect(shortcuts.preset1).toBeNull();
     expect(shortcuts.step?.key).toBe(0x70);
     expect(shortcuts.toggleWindow).toBe(initial.settings.shortcuts.toggleWindow);
-    const settings = { ...DEFAULT_SETTINGS, shortcuts, stepMs: 20, sleepScaling: true };
+    const settings = { ...DEFAULT_SETTINGS, shortcuts, stepMs: 20, sleepScaling: true, lastLaunchPath: 'C:\\th08.exe' };
     expect(reduce(initial, { type: 'settings', settings })).toMatchObject({ settings, sleepScaling: true });
+  });
+
+  it('selects a slot locally and applies native savestate updates', () => {
+    const legacy = reduce(initial, status);
+    expect(legacy).toMatchObject({
+      savestateEnabled: false, savestateReady: false, savestateBusy: false, activeSlot: 0,
+      savestateNotice: null, savestateErrorText: null,
+      slots: [0, 1, 2].map(index => ({ index, occupied: false, sizeMb: 0, lastMs: 0, savedAt: '' })),
+    });
+    const selected = reduce(legacy, { type: 'selectSlot', slot: 1 });
+    expect(selected.activeSlot).toBe(1);
+    const busy = reduce(selected, { ...status, savestateEnabled: true, savestateReady: true, savestateBusy: true });
+    expect(busy).toMatchObject({ activeSlot: 1, savestateEnabled: true, savestateReady: true, savestateBusy: true });
+    const slots = [...busy.slots];
+    slots[2] = { index: 2, occupied: true, sizeMb: 24, lastMs: 80, savedAt: '12:34:56' };
+    const saved = reduce(busy, { ...status, activeSlot: 2, slots, savestateBusy: false, savestateNotice: '已存档' });
+    expect(saved).toMatchObject({ activeSlot: 2, slots, savestateBusy: false, savestateNotice: '已存档' });
+    const failed = reduce(saved, { ...status, savestateNotice: null, savestateError: 'SAVESTATE_FAILED' });
+    expect(failed).toMatchObject({ slots, savestateNotice: null, savestateErrorText: '存读档操作失败，目标状态保持不变。' });
+    expect(reduce(failed, status).savestateErrorText).toBe(failed.savestateErrorText);
+    expect(reduce(failed, { ...status, savestateEnabled: false, savestateReady: false, savestateError: null }))
+      .toMatchObject({ savestateEnabled: false, savestateReady: false, savestateErrorText: null });
   });
 
   it('keeps the elevation target after cancellation and clears the notice on status', () => {

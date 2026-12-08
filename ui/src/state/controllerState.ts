@@ -1,6 +1,6 @@
 import {
   DEFAULT_SETTINGS, INITIAL_SPEED,
-  type AppSettings, type NativeMessage, type ProcessSummary, type ShortcutAction,
+  type AppSettings, type NativeMessage, type ProcessSummary, type SavestateSlotSummary, type ShortcutAction,
   type ShortcutBindings, type ShortcutCombo, type StatusMessage,
 } from '../bridge/bridge';
 
@@ -21,6 +21,13 @@ export interface ControllerState {
   errorCode: string | null;
   errorText: string | null;
   notice: string | null;
+  savestateEnabled: boolean;
+  savestateReady: boolean;
+  savestateBusy: boolean;
+  activeSlot: number;
+  slots: SavestateSlotSummary[];
+  savestateNotice: string | null;
+  savestateErrorText: string | null;
 }
 
 export function createInitialControllerState(connected: boolean): ControllerState {
@@ -30,6 +37,9 @@ export function createInitialControllerState(connected: boolean): ControllerStat
     sleepScaling: false, runtime: 'generic', effect: 'applied',
     processes: [], settings: DEFAULT_SETTINGS, speedCheckpoint: null,
     errorCode: null, errorText: null, notice: null,
+    savestateEnabled: false, savestateReady: false, savestateBusy: false, activeSlot: 0,
+    slots: [0, 1, 2].map(index => ({ index, occupied: false, sizeMb: 0, lastMs: 0, savedAt: '' })),
+    savestateNotice: null, savestateErrorText: null,
   };
 }
 
@@ -48,6 +58,10 @@ const errors: Record<string, string> = {
   TIMEOUT: '目标程序响应超时。',
   ALREADY_ATTACHED: '目标程序已有连接。',
   INTERNAL_ERROR: '控制器发生内部错误。',
+  SAVESTATE_UNAVAILABLE: '当前目标未启用软渲染存读档，请通过“软渲染启动”打开游戏。',
+  SAVESTATE_FAILED: '存读档操作失败，目标状态保持不变。',
+  LAUNCH_FAILED: '无法以软渲染模式启动所选程序。',
+  RUNTIME_MISSING: '缺少软渲染运行时（runtime/dxvk 或 runtime/mesa）。',
 };
 
 export const presetIndex = { preset1: 0, preset2: 1, preset3: 2 } as const;
@@ -78,6 +92,7 @@ type Action =
   | Exclude<NativeMessage, { type: 'shortcutRecorded' | 'shortcutAction' }>
   | { type: 'setSpeed'; speed: number; checkpoint?: number | null }
   | { type: 'setPaused'; paused: boolean }
+  | { type: 'selectSlot'; slot: number }
   | { type: 'reset' };
 
 export function controllerReducer(state: ControllerState, action: Action): ControllerState {
@@ -92,6 +107,14 @@ export function controllerReducer(state: ControllerState, action: Action): Contr
         sleepScaling: action.sleepScaling, runtime: action.runtime, effect: action.effect,
         errorCode: action.error, errorText: action.error && (errors[action.error] ?? action.error),
         notice: null,
+        savestateEnabled: action.savestateEnabled ?? state.savestateEnabled,
+        savestateReady: action.savestateReady ?? state.savestateReady,
+        savestateBusy: action.savestateBusy ?? state.savestateBusy,
+        activeSlot: action.activeSlot ?? state.activeSlot,
+        slots: action.slots ?? state.slots,
+        savestateNotice: action.savestateNotice === undefined ? state.savestateNotice : action.savestateNotice,
+        savestateErrorText: action.savestateError === undefined ? state.savestateErrorText :
+          action.savestateError && (errors[action.savestateError] ?? action.savestateError),
       };
     }
     case 'processList':
@@ -108,6 +131,8 @@ export function controllerReducer(state: ControllerState, action: Action): Contr
       return { ...state, desiredSpeed: action.speed, speedCheckpoint: action.checkpoint ?? null };
     case 'setPaused':
       return { ...state, desiredPaused: action.paused };
+    case 'selectSlot':
+      return { ...state, activeSlot: action.slot };
     case 'reset':
       return { ...state, desiredSpeed: INITIAL_SPEED, desiredPaused: false, speedCheckpoint: null };
     case 'elevationCancelled':

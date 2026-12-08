@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <type_traits>
 
@@ -28,6 +29,8 @@ enum class CommandOp : std::uint32_t {
     set_sleep_scaling = 5,
     reset = 6,
     shutdown = 7,
+    enable_savestate = 8,
+    restore_virtual_qpc = 9,
 };
 
 enum class TargetRuntime : std::uint32_t {
@@ -59,6 +62,10 @@ enum class ErrorCode : std::uint32_t {
     timeout,
     already_attached,
     internal_error,
+    savestate_unavailable,
+    savestate_failed,
+    launch_failed,
+    runtime_missing,
 };
 
 [[nodiscard]] inline std::string_view to_string(const ErrorCode code) noexcept {
@@ -78,6 +85,10 @@ enum class ErrorCode : std::uint32_t {
         case ErrorCode::timeout: return "TIMEOUT";
         case ErrorCode::already_attached: return "ALREADY_ATTACHED";
         case ErrorCode::internal_error: return "INTERNAL_ERROR";
+        case ErrorCode::savestate_unavailable: return "SAVESTATE_UNAVAILABLE";
+        case ErrorCode::savestate_failed: return "SAVESTATE_FAILED";
+        case ErrorCode::launch_failed: return "LAUNCH_FAILED";
+        case ErrorCode::runtime_missing: return "RUNTIME_MISSING";
     }
     return "INTERNAL_ERROR";
 }
@@ -88,6 +99,7 @@ struct CommandPacket {
     std::uint32_t flag{};
     std::uint32_t reserved{};
     double value{};
+    std::int64_t int_value{};
 };
 
 struct StatusPacket {
@@ -99,7 +111,37 @@ struct StatusPacket {
     TargetRuntime runtime{TargetRuntime::generic};
     EffectState effect{EffectState::applied};
     std::uint64_t revision{};
+    std::int64_t virtual_qpc{};
+    std::uint64_t cs_list_rva{};
+    std::uint32_t savestate_enabled{};
+    std::uint32_t savestate_ready{};
+    std::uint64_t sys_heap_base{};
+    std::uint64_t sys_heap_size{};
+    std::uint64_t cs_debug_slist_rva{};
 };
+
+inline constexpr std::size_t pinned_va_capacity = 16384;
+struct PinnedVaTable {
+    volatile LONG count;
+    LONG reserved;
+    std::uint64_t bases[pinned_va_capacity];
+};
+
+inline std::wstring barrier_req_name(std::uint32_t pid) {
+    return L"Local\\TimeTransle.BarrierReq." + std::to_wstring(pid);
+}
+
+inline std::wstring barrier_parked_name(std::uint32_t pid) {
+    return L"Local\\TimeTransle.BarrierParked." + std::to_wstring(pid);
+}
+
+inline std::wstring barrier_go_name(std::uint32_t pid) {
+    return L"Local\\TimeTransle.BarrierGo." + std::to_wstring(pid);
+}
+
+inline std::wstring pinned_va_name(std::uint32_t pid) {
+    return L"Local\\TimeTransle.PinnedVA." + std::to_wstring(pid);
+}
 
 struct HookBootstrap {
     std::uint32_t magic{ipc_magic};
@@ -110,8 +152,8 @@ struct HookBootstrap {
 static_assert(std::is_trivially_copyable_v<CommandPacket>);
 static_assert(std::is_trivially_copyable_v<StatusPacket>);
 static_assert(std::is_trivially_copyable_v<HookBootstrap>);
-static_assert(sizeof(CommandPacket) == 24);
-static_assert(sizeof(StatusPacket) == 40);
+static_assert(sizeof(CommandPacket) == 32);
+static_assert(sizeof(StatusPacket) == 88);
 
 [[nodiscard]] inline bool pipe_read_exact(
     const HANDLE pipe,

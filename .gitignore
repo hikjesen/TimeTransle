@@ -13,6 +13,7 @@
 
 # Runtime output
 /logs/
+/runtime/
 *.log
 *.dmp
 

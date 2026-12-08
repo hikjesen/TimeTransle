@@ -19,10 +19,12 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
     auto args = CommandLineToArgvW(GetCommandLineW(), &count);
     if (!args) return ERROR_INVALID_PARAMETER;
     std::optional<TargetIdentity> target;
-    if (count == 4 && std::wstring_view(args[1]) == L"--elevated-target") {
+    if (count == 4 && (std::wstring_view(args[1]) == L"--elevated-target" ||
+                       std::wstring_view(args[1]) == L"--elevated-savestate")) {
         std::uint64_t pid{}, creation{};
         if (parse_decimal(args[2], pid) && pid <= std::numeric_limits<std::uint32_t>::max() &&
-            parse_decimal(args[3], creation)) target = {static_cast<std::uint32_t>(pid), creation};
+            parse_decimal(args[3], creation))
+            target = {static_cast<std::uint32_t>(pid), creation, std::wstring_view(args[1]) == L"--elevated-savestate"};
     }
     LocalFree(args);
     if (count != 1 && !target) return ERROR_INVALID_PARAMETER;

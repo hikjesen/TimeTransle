@@ -14,4 +14,4 @@
 
 ## 当前方向
 
-即时存读档原型已归档到 `archive/checkpoint-mvp` 分支。`master` 维护 v0.2.0 时间控制架构。
+`master` 当前维护 v0.3.0 时间控制与零污染软渲染即时存读档架构。历史原型仍保留于 `archive/checkpoint-mvp` 分支。

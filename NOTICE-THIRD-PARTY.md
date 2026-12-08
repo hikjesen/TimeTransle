@@ -5,6 +5,8 @@
 | MinHook | 1.3.4 | BSD-2-Clause |
 | nlohmann/json | 3.12.0 | MIT |
 | Microsoft.Web.WebView2 | 1.0.3856.49 | Microsoft WebView2 SDK license |
+| DXVK | 2.7.1 | zlib |
+| Mesa3D (Lavapipe / llvmpipe) | 26.3.1 | MIT |
 | React | 19.2.8 | MIT |
 | React DOM | 19.2.8 | MIT |
 | @base-ui/react | 1.6.0 | MIT |

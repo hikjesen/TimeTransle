@@ -34,6 +34,8 @@ add_executable(
     src/hook_client.cpp
     src/settings_store.cpp
     src/shortcut_manager.cpp
+    src/snapshot_engine.cpp
+    src/software_launcher.cpp
     src/main.cpp
     src/process_icon.cpp
 )
@@ -50,8 +52,10 @@ target_link_libraries(
     nlohmann_json::nlohmann_json
     timetransle_webview2_loader
     advapi32
+    comdlg32
     gdiplus
     ole32
+    psapi
     shell32
     user32
 )

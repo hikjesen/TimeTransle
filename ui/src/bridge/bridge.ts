@@ -25,13 +25,15 @@ export interface ShortcutCombo {
   label: string;
 }
 
-export type ShortcutAction = 'preset1' | 'preset2' | 'preset3' | 'togglePause' | 'step' | 'toggleWindow';
+export type ShortcutAction = 'preset1' | 'preset2' | 'preset3' | 'togglePause' | 'step' | 'toggleWindow'
+  | 'saveState' | 'loadState';
 export type ShortcutBindings = Record<ShortcutAction, ShortcutCombo | null>;
 
 export interface AppSettings {
   presets: [number, number, number];
   stepMs: number;
   sleepScaling: boolean;
+  lastLaunchPath: string;
   shortcuts: ShortcutBindings;
 }
 
@@ -43,6 +45,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   presets: [1, 0.4, 2.5],
   stepMs: 16.67,
   sleepScaling: false,
+  lastLaunchPath: '',
   shortcuts: {
     preset1: defaultCombo(0x70, 'F1'),
     preset2: defaultCombo(0x71, 'F2'),
@@ -50,16 +53,28 @@ export const DEFAULT_SETTINGS: AppSettings = {
     togglePause: defaultCombo(0x73, 'F4'),
     step: defaultCombo(0x75, 'F6'),
     toggleWindow: defaultCombo(0x1b, 'Esc'),
+    saveState: defaultCombo(0x74, 'F5'),
+    loadState: defaultCombo(0x78, 'F9'),
   },
 };
 
 export type UiMessage =
   | { type: 'init' | 'listProcesses' | 'detach' | 'step' | 'reset' | 'relaunchElevated' | 'openLogs' }
   | { type: 'attach'; pid: number; creationTime: string }
+  | { type: 'launchSoftware'; path?: string }
+  | { type: 'selectSlot' | 'saveState' | 'loadState' | 'clearSlot'; slot: number }
   | { type: 'setSpeed'; speed: number }
   | { type: 'setPaused'; paused: boolean }
   | { type: 'updateSettings'; settings: AppSettings }
   | { type: 'setShortcutRecording'; recording: boolean };
+
+export interface SavestateSlotSummary {
+  index: number;
+  occupied: boolean;
+  sizeMb: number;
+  lastMs: number;
+  savedAt: string;
+}
 
 export interface StatusMessage {
   type: 'status';
@@ -71,6 +86,13 @@ export interface StatusMessage {
   runtime: 'generic' | 'unityMono' | 'unityIl2Cpp';
   effect: 'applied' | 'pending' | 'degraded' | 'failed';
   error: string | null;
+  savestateEnabled?: boolean;
+  savestateReady?: boolean;
+  savestateBusy?: boolean;
+  activeSlot?: number;
+  slots?: SavestateSlotSummary[];
+  savestateNotice?: string | null;
+  savestateError?: string | null;
 }
 
 export type NativeMessage =
@@ -79,7 +101,7 @@ export type NativeMessage =
   | { type: 'processIcons'; icons: Record<string, string> }
   | { type: 'settings'; settings: AppSettings }
   | { type: 'shortcutRecorded'; combo: ShortcutCombo | null }
-  | { type: 'shortcutAction'; action: Exclude<ShortcutAction, 'toggleWindow'> }
+  | { type: 'shortcutAction'; action: Exclude<ShortcutAction, 'toggleWindow' | 'saveState' | 'loadState'> }
   | { type: 'elevationCancelled' };
 
 type MessageHandler = (event: MessageEvent<unknown>) => void;

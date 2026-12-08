@@ -100,6 +100,15 @@ bool VirtualClock::reset() noexcept {
     return reanchor(initial_speed, false);
 }
 
+bool VirtualClock::restore_virtual_qpc(std::int64_t virtual_qpc) noexcept {
+    if (!ready_) return false;
+    ++sequence_;
+    real_anchor_qpc_.store(read_(context_));
+    virtual_anchor_qpc_.store(virtual_qpc);
+    ++sequence_;
+    return true;
+}
+
 bool VirtualClock::step_ms(double ms) noexcept {
     if (!ready_ || !paused_.load() || !std::isfinite(ms) || ms <= 0 || ms > 10'000) return false;
     ++sequence_;

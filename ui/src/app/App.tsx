@@ -64,6 +64,7 @@ function CloseIcon() {
 const shortcutRows = [
   ['preset1', '预设 1'], ['preset2', '预设 2'], ['preset3', '预设 3'],
   ['togglePause', '暂停 / 继续'], ['step', '暂停微步进'], ['toggleWindow', '显示 / 隐藏窗口'],
+  ['saveState', '即时存档'], ['loadState', '即时读档'],
 ] as const;
 
 const runtimeNames = { generic: 'Win32 时钟', unityMono: 'Unity Mono', unityIl2Cpp: 'Unity IL2CPP' };
@@ -102,6 +103,9 @@ export function App() {
   const targetName = state.target?.windowTitle || state.target?.name;
   const mainStatus = attached && state.effect === 'failed' ? '翻译失败' : sessionNames[state.sessionState];
   const { settings } = state;
+  const activeSlotOccupied = state.slots.some(slot => slot.index === state.activeSlot && slot.occupied);
+  const savestateStatus = state.savestateBusy ? '正在存读档…'
+    : state.savestateErrorText ? '操作失败' : state.savestateNotice;
 
   function updateSettings(next: AppSettings) {
     dispatch({ type: 'settings', settings: next });
@@ -172,6 +176,11 @@ export function App() {
     }
   }
 
+  function launchSoftware(path?: string) {
+    bridge.send(path ? { type: 'launchSoftware', path } : { type: 'launchSoftware' });
+    setProcessPickerOpen(false);
+  }
+
   const query = processQuery.trim().toLowerCase();
   const matches = state.processes.filter(p =>
     p.windowTitle.toLowerCase().includes(query) || p.name.toLowerCase().includes(query) || String(p.pid).includes(query));
@@ -180,7 +189,7 @@ export function App() {
   const filteredProcesses = showBackground ? foreground.concat(background) : foreground;
 
   return (
-    <main className={styles.shell}>
+    <main className={styles.shell} data-savestate={state.savestateEnabled || undefined}>
       <header className={styles.header}>
         <div className={styles.identity}>
           <h1>TimeTransle</h1>
@@ -242,6 +251,16 @@ export function App() {
                   <div><dt>已应用</dt><dd>{state.appliedSpeed === null ? '—' :
                     `${state.appliedSpeed.toFixed(2)}×${state.appliedPaused ? ' · 已暂停' : ''}`}</dd></div>
                   <div><dt>状态</dt><dd>{attached ? effectNames[state.effect] : mainStatus}</dd></div>
+                  <div><dt>存读档</dt><dd>{state.savestateEnabled
+                    ? (state.savestateReady ? '已就绪（3 槽）' : '等待渲染器…') : '未启用（需软渲染启动）'}</dd></div>
+                  {state.savestateEnabled && state.slots.filter(slot => slot.occupied).map(slot => (
+                    <div key={slot.index}>
+                      <dt>槽位 {slot.index + 1} · {slot.sizeMb.toFixed(1)} MB · {slot.savedAt.match(/\d{2}:\d{2}:\d{2}/)?.[0] ?? slot.savedAt}</dt>
+                      <dd><button className={styles.diagnosticsButton} disabled={state.savestateBusy}
+                        aria-label={`清空槽位 ${slot.index + 1}`}
+                        onClick={() => bridge.send({ type: 'clearSlot', slot: slot.index })}>清空</button></dd>
+                    </div>
+                  ))}
                 </dl>
                 {attached && <button className={styles.diagnosticsButton}
                   onClick={() => bridge.send({ type: 'detach' })}>断开连接</button>}
@@ -328,7 +347,11 @@ export function App() {
           <span className={styles.targetName} title={state.target?.name}>{targetName}</span>
           <span aria-hidden="true">·</span>
         </>}
-        {state.errorText ? (
+        {savestateStatus ? (
+          <span className={styles.targetStatus} title={state.savestateBusy ? undefined : state.savestateErrorText ?? savestateStatus}>
+            {savestateStatus}
+          </span>
+        ) : state.errorText ? (
           <span className={styles.failureWrap}>
             <span className={styles.targetStatus}>{mainStatus}</span>
             <span className={styles.statusTooltip} role="tooltip">{state.errorText}</span>
@@ -337,6 +360,26 @@ export function App() {
         {state.errorText && <button type="button" className={styles.errorIndicator}
           onClick={() => setDetailsOpen(true)} aria-label="查看错误详情">!</button>}
       </div>
+
+      {state.savestateEnabled && (
+        <div className={styles.savestateBar} role="group" aria-label="即时存读档">
+          {state.slots.map(slot => (
+            <button key={slot.index} className={styles.slotPill}
+              aria-label={`槽位 ${slot.index + 1}，${slot.occupied ? '已有存档' : '空'}`}
+              aria-pressed={state.activeSlot === slot.index} data-occupied={slot.occupied || undefined}
+              onClick={() => {
+                dispatch({ type: 'selectSlot', slot: slot.index });
+                bridge.send({ type: 'selectSlot', slot: slot.index });
+              }}>{slot.index + 1}</button>
+          ))}
+          <button className={styles.toolButton} disabled={!state.savestateReady || state.savestateBusy}
+            title={settings.shortcuts.saveState?.label ?? '未绑定快捷键'}
+            onClick={() => bridge.send({ type: 'saveState', slot: state.activeSlot })}>存档</button>
+          <button className={styles.toolButton} disabled={!state.savestateReady || state.savestateBusy || !activeSlotOccupied}
+            title={settings.shortcuts.loadState?.label ?? '未绑定快捷键'}
+            onClick={() => bridge.send({ type: 'loadState', slot: state.activeSlot })}>读档</button>
+        </div>
+      )}
 
       <nav className={styles.toolbar} aria-label="核心控制">
         <button type="button" className={styles.toolButton} disabled={!attached}
@@ -370,6 +413,16 @@ export function App() {
                   <Dialog.Close className={styles.iconButton} aria-label="关闭进程选择">
                     <CloseIcon />
                   </Dialog.Close>
+                </div>
+                <div className={styles.launchBox}>
+                  <button className={styles.launchButton} onClick={() => launchSoftware()}>软渲染启动游戏…</button>
+                  {settings.lastLaunchPath && (
+                    <button className={styles.diagnosticsButton} title={settings.lastLaunchPath}
+                      onClick={() => launchSoftware(settings.lastLaunchPath)}>
+                      重启动 {settings.lastLaunchPath.split(/[\\/]/).pop()}
+                    </button>
+                  )}
+                  <p className={styles.quietNote}>零污染软渲染启动，解锁 3 槽即时存读档</p>
                 </div>
                 <input
                   className={styles.searchInput}
@@ -433,7 +486,7 @@ export function App() {
         </Dialog.Root>
       </nav>
 
-      <p className={styles.liveRegion} aria-live="polite">{targetName} {mainStatus}</p>
+      <p className={styles.liveRegion} aria-live="polite">{targetName} {savestateStatus || mainStatus}</p>
     </main>
   );
 }

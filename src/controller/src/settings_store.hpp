@@ -26,6 +26,8 @@ struct ShortcutBindings {
     std::optional<ShortcutCombo> togglePause{ShortcutCombo{{VK_OEM_3}, VK_F4, "` + F4"}};
     std::optional<ShortcutCombo> step{ShortcutCombo{{VK_OEM_3}, VK_F6, "` + F6"}};
     std::optional<ShortcutCombo> toggleWindow{ShortcutCombo{{VK_OEM_3}, VK_ESCAPE, "` + Esc"}};
+    std::optional<ShortcutCombo> saveState{ShortcutCombo{{VK_OEM_3}, VK_F5, "` + F5"}};
+    std::optional<ShortcutCombo> loadState{ShortcutCombo{{VK_OEM_3}, VK_F9, "` + F9"}};
 };
 
 struct BindingField {
@@ -35,7 +37,8 @@ struct BindingField {
 inline constexpr BindingField binding_fields[] = {
     {"preset1", &ShortcutBindings::preset1}, {"preset2", &ShortcutBindings::preset2},
     {"preset3", &ShortcutBindings::preset3}, {"togglePause", &ShortcutBindings::togglePause},
-    {"step", &ShortcutBindings::step}, {"toggleWindow", &ShortcutBindings::toggleWindow}
+    {"step", &ShortcutBindings::step}, {"toggleWindow", &ShortcutBindings::toggleWindow},
+    {"saveState", &ShortcutBindings::saveState}, {"loadState", &ShortcutBindings::loadState}
 };
 inline constexpr std::array<std::uint32_t, 4> modifier_keys{VK_OEM_3, VK_CONTROL, VK_MENU, VK_SHIFT};
 
@@ -51,6 +54,7 @@ struct AppSettings {
     bool sleep_scaling{false};
     ShortcutBindings shortcuts;
     WindowPlacement window;
+    std::string last_launch_path;
 };
 
 nlohmann::json settings_to_json(const AppSettings& settings);

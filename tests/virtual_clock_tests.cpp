@@ -46,4 +46,19 @@ int main() {
     CHECK(matches(elapsed));
     now += 100'000;
     CHECK(matches(elapsed + 1000));
+
+    const auto saved_qpc = clock.read_qpc();
+    CHECK(clock.set_speed(2.0));
+    now += 50'000;
+    CHECK(matches(elapsed + 2000));
+    CHECK(clock.restore_virtual_qpc(saved_qpc));
+    CHECK(matches(elapsed + 1000));
+    CHECK(clock.state().speed == 2.0 && !clock.state().paused);
+    now += 25'000;
+    CHECK(matches(elapsed + 1500));
+
+    CHECK(clock.set_paused(true));
+    CHECK(clock.restore_virtual_qpc(saved_qpc));
+    now += 25'000;
+    CHECK(clock.state().paused && matches(elapsed + 1000));
 }

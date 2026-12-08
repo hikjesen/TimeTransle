@@ -22,5 +22,11 @@ try {
         if ($LASTEXITCODE) { throw "Build failed for $preset." }
     }
     $x86 = "out\build\windows-x86\bin\$Configuration"
-    Copy-Item "$x86\TimeTransleInjector32.exe", "$x86\TimeTransleHook32.dll" "out\build\windows-x64\bin\$Configuration" -Force
+    $x64 = "out\build\windows-x64\bin\$Configuration"
+    Copy-Item "$x86\TimeTransleInjector32.exe", "$x86\TimeTransleHook32.dll" $x64 -Force
+    $runtimeSrc = Join-Path $root 'runtime'
+    $runtimeDst = Join-Path $root "$x64\runtime"
+    if ((Test-Path -LiteralPath $runtimeSrc) -and -not (Test-Path -LiteralPath $runtimeDst)) {
+        New-Item -ItemType Junction -Path $runtimeDst -Target $runtimeSrc | Out-Null
+    }
 } finally { Pop-Location }

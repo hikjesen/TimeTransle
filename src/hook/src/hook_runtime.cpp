@@ -1,3 +1,4 @@
+#include "savestate_hooks.hpp"
 #include "timetransle/hook/unity_adapter.hpp"
 #include "timetransle/shared/virtual_clock.hpp"
 #include "timetransle/shared/win_handle.hpp"
@@ -211,10 +212,15 @@ bool install_hooks() {
     return true;
 }
 
-void reset_session() {
+void reset_clock_session() {
     sleep_scaling_enabled.store(false);
     clock_storage->reset();
     unity.reset_to_normal(clock_storage->state().revision);
+}
+
+void reset_session() {
+    savestate::disable();
+    reset_clock_session();
 }
 
 StatusPacket execute(const CommandPacket& cmd) {
@@ -223,6 +229,12 @@ StatusPacket execute(const CommandPacket& cmd) {
     if (ok) {
         switch (cmd.op) {
             case CommandOp::get_status: break;
+            case CommandOp::enable_savestate:
+                ok = savestate::enable(original_sleep);
+                break;
+            case CommandOp::restore_virtual_qpc:
+                ok = clock.restore_virtual_qpc(cmd.int_value);
+                break;
             case CommandOp::set_speed:
             case CommandOp::set_paused: {
                 ok = cmd.op == CommandOp::set_speed ? clock.set_speed(cmd.value) :
@@ -242,6 +254,8 @@ StatusPacket execute(const CommandPacket& cmd) {
                 if (ok) sleep_scaling_enabled.store(cmd.flag != 0);
                 break;
             case CommandOp::reset:
+                reset_clock_session();
+                break;
             case CommandOp::shutdown:
                 reset_session();
                 break;
@@ -251,10 +265,19 @@ StatusPacket execute(const CommandPacket& cmd) {
     const auto state = clock.state();
     StatusPacket status{};
     status.error = ok ? ErrorCode::ok : ErrorCode::invalid_argument;
+    if (!ok && cmd.magic == ipc_magic && cmd.op == CommandOp::enable_savestate)
+        status.error = ErrorCode::savestate_unavailable;
     status.speed = state.speed;
     status.paused = state.paused;
     status.sleep_scaling = sleep_scaling_enabled.load();
     status.revision = state.revision;
+    status.virtual_qpc = clock.read_qpc();
+    status.cs_list_rva = savestate::cs_list_rva();
+    status.cs_debug_slist_rva = savestate::cs_debug_slist_rva();
+    status.sys_heap_base = savestate::sys_heap_base();
+    status.sys_heap_size = savestate::sys_heap_size();
+    status.savestate_enabled = savestate::is_enabled() ? 1U : 0U;
+    status.savestate_ready = savestate::is_ready() ? 1U : 0U;
     unity.fill_status(status);
     return status;
 }

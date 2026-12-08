@@ -12,6 +12,19 @@
     linear-gradient(155deg, #090604 0%, #030201 63%, #060302 100%);
 }
 
+.shell[data-savestate] {
+  grid-template-rows: 25px minmax(0, 1fr) 20px 32px 42px;
+}
+
+.shell[data-savestate] .dialArea {
+  container-type: size;
+}
+
+.shell[data-savestate] .dialArea figure {
+  /* Reserve the readout, figure gap and hover lift below the 1:0.82 face. */
+  max-width: calc((100cqh - 39px) / 0.82);
+}
+
 .header {
   display: flex;
   align-items: center;
@@ -178,6 +191,49 @@
   place-items: center;
 }
 
+.savestateBar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+
+.slotPill {
+  position: relative;
+  width: 30px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid #48382a;
+  border-radius: 12px;
+  background: #14100c;
+  color: #b8a894;
+  font-size: 0.68rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.slotPill[aria-pressed="true"] {
+  border-color: #bd905e;
+  background: #372819;
+  color: #f1d3aa;
+}
+
+.slotPill[data-occupied]::after {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: #d7b17f;
+  content: "";
+}
+
+.savestateBar .toolButton {
+  height: 24px;
+  padding: 0 10px;
+  background: #19120d;
+}
+
 .toolbar {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -291,8 +347,8 @@
 
 .processPanel {
   display: grid;
-  grid-template-rows: auto auto auto minmax(0, 1fr);
-  gap: 11px;
+  grid-template-rows: repeat(4, auto) minmax(0, 1fr);
+  gap: 8px;
   height: min(100%, 335px);
   padding: 14px 12px 12px;
 }
@@ -317,6 +373,36 @@
   margin: 4px 0 0;
   color: #756b61;
   font-size: 0.64rem;
+}
+
+.launchBox {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  justify-items: start;
+  gap: 4px 6px;
+}
+
+.launchButton {
+  min-height: 28px;
+  padding: 4px 9px;
+  border: 0;
+  border-radius: 8px;
+  background: #c8965f;
+  color: #1b1008;
+  font-size: 0.68rem;
+  font-weight: 650;
+}
+
+.launchBox .diagnosticsButton {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.launchBox p {
+  grid-column: 1 / -1;
 }
 
 .searchInput {
@@ -674,6 +760,8 @@
 }
 
 .iconButton:focus-visible,
+.slotPill:focus-visible,
+.launchButton:focus-visible,
 .toolButton:focus-visible,
 .processItem:focus-visible,
 .errorIndicator:focus-visible,
@@ -700,6 +788,10 @@
 }
 
 @media (max-width: 335px), (max-height: 335px) {
+  .shell[data-savestate] {
+    grid-template-rows: 23px minmax(0, 1fr) 18px 26px 38px;
+  }
+
   .shell {
     grid-template-rows: 23px minmax(0, 1fr) 18px 38px;
     gap: 2px;

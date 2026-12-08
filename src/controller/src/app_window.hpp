@@ -1,6 +1,7 @@
 #pragma once
 #include "hook_client.hpp"
 #include "shortcut_manager.hpp"
+#include "software_launcher.hpp"
 #include <wrl.h>
 #include <WebView2.h>
 #include <nlohmann/json.hpp>
@@ -9,6 +10,7 @@ namespace timetransle::controller {
 struct TargetIdentity {
     std::uint32_t pid;
     std::uint64_t creation_time;
+    bool enable_savestate{};
 };
 
 class AppWindow {
@@ -32,6 +34,8 @@ private:
     void post_settings();
     void save_placement();
     void attach(TargetIdentity identity);
+    void launch_software(std::string path);
+    void handle_slot(std::string_view action, std::size_t slot);
     void end_session(bool graceful);
     void relaunch_elevated();
     void apply_status(StatusPacket packet);
@@ -57,14 +61,20 @@ private:
     UniqueHandle target_process_;
     std::string state_{"idle"};
     StatusPacket status_{};
+    std::size_t active_slot_{};
+    SavestateSnapshotView savestate_view_{};
+    bool enable_savestate_{};
     HookClient client_;
 
     std::mutex updates_mutex_;
     std::optional<StatusPacket> latest_status_;
+    std::optional<SavestateSnapshotView> latest_savestate_;
+    std::optional<LaunchResult> launch_result_;
     std::deque<nlohmann::json> scan_updates_;
     std::condition_variable_any scan_changed_;
     std::stop_source scan_cancel_;
     bool scan_requested_{};
     std::jthread scanner_;
+    std::jthread launcher_;
 };
 } // namespace timetransle::controller
