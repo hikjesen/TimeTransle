@@ -105,7 +105,7 @@ Block encode(Bytes in) {
     if (in.empty()) return {};
     if (in.size() == 1 || !std::memcmp(in.data(), in.data()+1, in.size()-1))
         return in.front() ? Block{Kind::UniformPage,{in.front()}} : Block{};
-    if (in.size() >= 8 && !std::memcmp(in.data(), in.data()+4, in.size()-4))
+    if (in.size() > 4 && !std::memcmp(in.data(), in.data()+4, in.size()-4))
         return {Kind::UniformPage, Buffer(in.begin(), in.begin()+4)};
     auto compressed = compress(in);
     if (compressed.size() < in.size()) return {Kind::Lz4Block, std::move(compressed)};
@@ -140,7 +140,14 @@ Block encode_delta(Bytes in, Bytes base) {
     return encode(delta);
 }
 bool decode_delta(Kind k, Bytes payload, Bytes base, std::span<Byte> out) {
-    if (base.size()!=out.size() || !decode(k,payload,out)) return false;
+    if (base.size()!=out.size()) return false;
+    if (!base.empty() && base.data()==out.data()) {
+        Buffer diff(out.size());
+        if (!decode(k,payload,diff)) return false;
+        for (std::size_t i=0; i<out.size(); ++i) out[i]^=diff[i];
+        return true;
+    }
+    if (!decode(k,payload,out)) return false;
     for (std::size_t i=0; i<out.size(); ++i) out[i]^=base[i];
     return true;
 }
