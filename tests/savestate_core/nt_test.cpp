@@ -38,6 +38,16 @@ template<class W> void exercise() {
     CHECK(!capture_fls<W>(view,threads,{0,8,16,24}));
     CHECK(!capture_fls<W>(view,threads,{4000,8,16,24}));
     CHECK(!clear_cs_debug_slist<W>(view,4095));
+    constexpr Address high=0x712300000000ULL;
+    MemoryView high_view{
+        [&](Address a,std::span<Byte> b){return a>=high && view.read(a-high,b);},
+        [](Address a){return a==high+64;},[](Address){return false;}};
+    if constexpr(sizeof(W)==8) {
+        links(64,W(high+512),W(high+512));
+        links(512,W(high+64),W(high+64));
+        put(512-sizeof(W),W(high+128));
+        CHECK(capture_cs_owners<W>(high_view,high+64)->at(high+512)==high+128);
+    } else CHECK(!capture_cs_owners<W>(high_view,high+64));
     std::fill_n(mem.begin()+300,2*sizeof(W),0xff);
     auto header=clear_cs_debug_slist<W>(view,300);
     CHECK(header && header->bytes[0]==0 && header->bytes[1]==0);
