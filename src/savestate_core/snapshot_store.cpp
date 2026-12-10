@@ -56,7 +56,7 @@ void Frame::append(Block block,const Entry* baseline) {
     pages_.push_back({this,baseline,arena_.size(),static_cast<std::uint16_t>(block.payload.size()),block.kind});
     arena_.insert(arena_.end(),block.payload.begin(),block.payload.end());
 }
-Frame::Ptr Frame::capture(const Capture& input,Ptr parent) {
+Frame::Ptr Frame::capture(const Capture& input,Ptr parent,std::size_t byte_limit) {
     auto f=std::shared_ptr<Frame>(new Frame);
     if(parent && parent->depth()<max_depth) {
         f->parent_=std::move(parent);
@@ -107,6 +107,7 @@ Frame::Ptr Frame::capture(const Capture& input,Ptr parent) {
             f->append(encode(data),nullptr);
         }
     }
+    if(f->own_bytes()>byte_limit) f->arena_.shrink_to_fit();
     return f;
 }
 std::size_t Frame::own_bytes() const {
@@ -241,14 +242,14 @@ const Frame* SnapshotStore::load(std::size_t index) {
 }
 bool SnapshotStore::push(const Capture& input) {
     const auto keep=ring_.empty()?0:cursor_+1;
-    auto f=Frame::capture(input,keep?ring_[keep-1]:nullptr);
+    auto f=Frame::capture(input,keep?ring_[keep-1]:nullptr,budget_);
     std::size_t used=ring_bytes_, first=0;
     for(auto i=keep;i<ring_.size();++i) used-=ring_[i]->own_bytes();
     while(f->own_bytes()>budget_ || used>budget_-f->own_bytes()) {
         if(first==keep) return false;
         auto end=first+1;
         while(end<keep && ring_[end]->depth()!=0) ++end;
-        if(end==keep && f->depth()) f=Frame::capture(input);
+        if(end==keep && f->depth()) f=Frame::capture(input,{},budget_);
         while(first<end) used-=ring_[first++]->own_bytes();
     }
     PinnedVaPlanner next;
