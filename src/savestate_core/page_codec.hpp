@@ -19,5 +19,6 @@ struct Block {
 Block encode(Bytes input);
 bool decode(Kind kind, Bytes payload, std::span<Byte> output);
 Block encode_delta(Bytes input, Bytes baseline);
+// Baseline and output may be identical or disjoint; payload must be separate.
 bool decode_delta(Kind kind, Bytes payload, Bytes baseline, std::span<Byte> output);
 } // namespace timetransle::core
