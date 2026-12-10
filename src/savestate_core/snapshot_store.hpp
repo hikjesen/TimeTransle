@@ -24,7 +24,8 @@ public:
     using Ptr = std::shared_ptr<const Frame>;
     Frame(const Frame&) = delete;
     Frame& operator=(const Frame&) = delete;
-    static Ptr capture(const Capture&, Ptr parent = {});
+    static Ptr capture(const Capture&, Ptr parent = {},
+                       std::size_t byte_limit = static_cast<std::size_t>(-1));
     bool read(Address page, Page& output) const;
     const auto& ranges() const { return ranges_; }
     const auto& pins() const { return pins_; }
