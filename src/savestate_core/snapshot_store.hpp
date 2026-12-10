@@ -36,8 +36,9 @@ public:
 private:
     Frame() = default;
     friend class SpillStore;
+    friend class SnapshotStore;
     struct Entry {
-        const Frame* owner;
+        const Buffer* arena;
         const Entry* baseline;
         std::size_t offset;
         std::uint16_t length;
@@ -45,8 +46,18 @@ private:
         Bytes payload() const;
         void unpack(Page&) const;
     };
-    const Entry* find(Address page) const;
-    void append(Block, const Entry*);
+    struct SlotPage {
+        Buffer bytes;
+        Entry entry;
+        std::shared_ptr<const SlotPage> parent;
+        unsigned depth;
+    };
+    static Ptr build(const Capture&, Ptr, std::size_t limit, bool manual);
+    std::optional<std::size_t> index_of(Address page) const;
+    const Entry& entry_at(std::size_t i) const;
+    void append(Block, const Entry*, std::shared_ptr<const SlotPage> parent = {});
+    bool manual_{};
+    std::vector<std::shared_ptr<const SlotPage>> slot_pages_;
     Ptr parent_;
     unsigned depth_{};
     std::vector<PageRange> ranges_;
@@ -59,7 +70,7 @@ class SpillStore {
 public:
     // A self-contained single frame at the current FILE position.
     static bool write(std::FILE*, const Frame&);
-    static Frame::Ptr read(std::FILE*);
+    static Frame::Ptr read(std::FILE*, bool manual = false);
 };
 
 class PinnedVaPlanner {
