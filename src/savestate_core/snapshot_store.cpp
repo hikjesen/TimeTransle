@@ -26,7 +26,7 @@ bool write_bytes(std::FILE* f, Bytes b) {
 }
 } // namespace
 
-Bytes Frame::Entry::payload() const { return Bytes(owner->arena_).subspan(offset,length); }
+Bytes Frame::Entry::payload() const { return Bytes(*arena).subspan(offset,length); }
 void Frame::Entry::unpack(Page& out) const {
     if(!baseline) {
         (void)decode(kind,payload(),out);
@@ -37,29 +37,49 @@ void Frame::Entry::unpack(Page& out) const {
     (void)decode(kind,payload(),diff);
     for(std::size_t i=0;i<page_size;++i) out[i]^=diff[i];
 }
-const Frame::Entry* Frame::find(Address page) const {
-    if(page%page_size) return nullptr;
+std::optional<std::size_t> Frame::index_of(Address page) const {
+    if(page%page_size) return {};
     auto it=std::upper_bound(ranges_.begin(),ranges_.end(),page,
         [](Address a,const PageRange& r){return a<r.address;});
-    if(it==ranges_.begin()) return nullptr;
+    if(it==ranges_.begin()) return {};
     --it;
     const auto index=(page-it->address)/page_size;
-    return index<it->count ? &pages_[it->first+static_cast<std::size_t>(index)] : nullptr;
+    if(index>=it->count) return {};
+    return it->first+static_cast<std::size_t>(index);
+}
+const Frame::Entry& Frame::entry_at(std::size_t i) const {
+    return manual_?slot_pages_[i]->entry:pages_[i];
 }
 bool Frame::read(Address page,Page& out) const {
-    auto e=find(page);
-    if(!e) return false;
-    e->unpack(out);
+    auto index=index_of(page);
+    if(!index) return false;
+    entry_at(*index).unpack(out);
     return true;
 }
-void Frame::append(Block block,const Entry* baseline) {
-    pages_.push_back({this,baseline,arena_.size(),static_cast<std::uint16_t>(block.payload.size()),block.kind});
+void Frame::append(Block block,const Entry* baseline,std::shared_ptr<const SlotPage> parent) {
+    const auto length=static_cast<std::uint16_t>(block.payload.size());
+    if(manual_) {
+        auto page=std::make_shared<SlotPage>();
+        page->bytes=std::move(block.payload);
+        page->entry={&page->bytes,baseline,0,length,block.kind};
+        page->depth=parent?parent->depth+1:0;
+        page->parent=std::move(parent);
+        depth_=std::max(depth_,page->depth);
+        slot_pages_.push_back(std::move(page));
+        return;
+    }
+    pages_.push_back({&arena_,baseline,arena_.size(),length,block.kind});
     arena_.insert(arena_.end(),block.payload.begin(),block.payload.end());
 }
 Frame::Ptr Frame::capture(const Capture& input,Ptr parent,std::size_t byte_limit) {
+    return build(input,std::move(parent),byte_limit,false);
+}
+Frame::Ptr Frame::build(const Capture& input,Ptr parent,std::size_t byte_limit,bool manual) {
     auto f=std::shared_ptr<Frame>(new Frame);
-    if(parent && parent->depth()<max_depth) {
-        f->parent_=std::move(parent);
+    f->manual_=manual;
+    if(!manual && parent && parent->depth()>=max_depth) parent.reset();
+    if(!manual && parent) {
+        f->parent_=parent;
         f->depth_=f->parent_->depth()+1;
     }
     f->pins_.assign(input.pins.begin(),input.pins.end());
@@ -76,27 +96,37 @@ Frame::Ptr Frame::capture(const Capture& input,Ptr parent,std::size_t byte_limit
         total+=count;
         end=r.address+r.bytes.size();
     }
-    f->pages_.reserve(total);
+    if(manual) f->slot_pages_.reserve(total);
+    else f->pages_.reserve(total);
     Page scratch;
     static constexpr Page zeros{};
     for(auto r:input.regions) {
         for(std::size_t off=0;off<r.bytes.size();off+=page_size) {
             const auto data=r.bytes.subspan(off,page_size);
-            auto old=f->parent_ ? f->parent_->find(r.address+off) : nullptr;
-            if(old) {
+            auto index=parent?parent->index_of(r.address+off):std::nullopt;
+            if(index) {
+                const auto old=&parent->entry_at(*index);
+                auto slot_page=manual?parent->slot_pages_[*index]:nullptr;
                 Bytes base;
                 if(!old->baseline && old->kind==Kind::RawPage) base=old->payload();
                 else if(!old->baseline && old->kind==Kind::ZeroPage) base=zeros;
                 else { old->unpack(scratch); base=scratch; }
                 if(!std::memcmp(data.data(),base.data(),page_size)) {
-                    f->pages_.push_back(*old);
+                    if(manual) {
+                        f->depth_=std::max(f->depth_,slot_page->depth);
+                        f->slot_pages_.push_back(std::move(slot_page));
+                    } else f->pages_.push_back(*old);
+                    continue;
+                }
+                if(slot_page && slot_page->depth>=max_depth) {
+                    f->append(encode(data),nullptr);
                     continue;
                 }
                 auto delta=encode_delta(data,base);
                 if(delta.kind!=Kind::RawPage && base.data()!=zeros.data()) {
                     // Prefer a compact absolute fill when a textured page is cleared.
                     if(!std::memcmp(data.data(),data.data()+4,page_size-4)) f->append(encode(data),nullptr);
-                    else f->append(std::move(delta),old);
+                    else f->append(std::move(delta),old,std::move(slot_page));
                     continue;
                 }
                 if(base.data()==zeros.data()) {
@@ -107,11 +137,20 @@ Frame::Ptr Frame::capture(const Capture& input,Ptr parent,std::size_t byte_limit
             f->append(encode(data),nullptr);
         }
     }
-    if(f->own_bytes()>byte_limit) f->arena_.shrink_to_fit();
+    if(!manual && f->own_bytes()>byte_limit) f->arena_.shrink_to_fit();
     return f;
 }
 std::size_t Frame::own_bytes() const {
-    return sizeof(Frame)+arena_.capacity()+metadata_.capacity()+pages_.capacity()*sizeof(Entry)+
+    // Charge manual page nodes reclaimed when this root is dropped.
+    std::size_t resident=slot_pages_.capacity()*sizeof(std::shared_ptr<const SlotPage>);
+    for(const auto& head:slot_pages_) {
+        auto link=&head;
+        while(*link && link->use_count()==1) {
+            resident+=sizeof(SlotPage)+(*link)->bytes.capacity();
+            link=&(*link)->parent;
+        }
+    }
+    return resident+sizeof(Frame)+arena_.capacity()+metadata_.capacity()+pages_.capacity()*sizeof(Entry)+
         ranges_.capacity()*sizeof(PageRange)+pins_.capacity()*sizeof(Address);
 }
 
@@ -124,7 +163,7 @@ bool SpillStore::write(std::FILE* f,const Frame& frame) {
     for(auto r:frame.ranges_) {
         if(!put(f,r.address,8) || !put(f,r.count,8)) return false;
         for(std::size_t i=0;i<r.count;++i) {
-            const auto& e=frame.pages_[r.first+i];
+            const auto& e=frame.entry_at(r.first+i);
             auto kind=e.kind;
             Bytes payload=e.payload();
             Block full;
@@ -139,11 +178,12 @@ bool SpillStore::write(std::FILE* f,const Frame& frame) {
     }
     return std::fflush(f)==0;
 }
-Frame::Ptr SpillStore::read(std::FILE* f) {
+Frame::Ptr SpillStore::read(std::FILE* f,bool manual) {
     std::uint64_t magic,version,pins,metadata,ranges;
     if(!f || !get(f,magic,4) || magic!=0x34535454 || !get(f,version,4) || version!=1 ||
        !get(f,pins,8) || pins>PinnedVaPlanner::capacity || !get(f,metadata,8) || !get(f,ranges,8)) return {};
     auto frame=std::shared_ptr<Frame>(new Frame);
+    frame->manual_=manual;
     for(std::uint64_t i=0;i<pins;++i) {
         Address pin;
         if(!get(f,pin,8) || (i && pin<=frame->pins_.back())) return {};
@@ -159,10 +199,11 @@ Frame::Ptr SpillStore::read(std::FILE* f) {
     Address end=0;
     for(std::uint64_t i=0;i<ranges;++i) {
         Address address,count;
+        const auto page_count=manual?frame->slot_pages_.size():frame->pages_.size();
         if(!get(f,address,8) || !get(f,count,8) || address<end || !valid_range(address,count) ||
-           count>frame->pages_.max_size()-frame->pages_.size()) return {};
+           count>frame->pages_.max_size()-page_count) return {};
         end=address+count*page_size;
-        frame->ranges_.push_back({address,frame->pages_.size(),static_cast<std::size_t>(count)});
+        frame->ranges_.push_back({address,page_count,static_cast<std::size_t>(count)});
         for(std::uint64_t p=0;p<count;++p) {
             std::uint64_t k,n;
             if(!get(f,k,1) || k>3 || !get(f,n,2) || n>page_size ||
@@ -207,7 +248,7 @@ bool SnapshotStore::save(std::size_t index,const Capture& input) {
     if(!propose(next,index,0,ring_.size(),input.pins)) return false;
     auto parent=slots_[index].frame;
     if(!parent) for(const auto& s:slots_) if(s.frame) { parent=s.frame; break; }
-    slots_[index]={Frame::capture(input,std::move(parent)),{},{}};
+    slots_[index]={Frame::build(input,std::move(parent),SIZE_MAX,true),{},{}};
     pinned_=std::move(next);
     return true;
 }
@@ -235,7 +276,7 @@ const Frame* SnapshotStore::load(std::size_t index) {
     auto& s=slots_[index];
     if(!s.frame && s.file) {
         if(std::fseek(s.file.get(),0,SEEK_SET)!=0) return nullptr;
-        s.frame=SpillStore::read(s.file.get());
+        s.frame=SpillStore::read(s.file.get(),true);
         if(s.frame) { s.file.reset(); s.cold_pins={}; }
     }
     return s.frame.get();
