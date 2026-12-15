@@ -1,0 +1,28 @@
+{
+  "viewBox": [56, 56, 400, 400],
+  "center": 256,
+  "rings": { "outer": [179, 13], "middle": [156, 9], "inner": [110, 7] },
+  "connector": { "inner": 154, "outer": 181, "width": 9, "angles": [0, 90, 180, 270] },
+  "hands": { "minute": 107, "hour": 104, "width": 9, "hourReference": 90, "hourRatio": 0.08333333333333333 },
+  "hub": { "radius": 20, "voidRadius": 8, "voidColor": "#050302" },
+  "halo": { "color": "#e39755", "blur": 17, "opacity": 0.63 },
+  "softGlow": { "color": "#f6c88b", "blur": 4.5, "opacity": 0.46 },
+  "core": { "y1": 64, "y2": 448, "stops": [[0, "#c69a73"], [0.48, "#e7c092"], [1, "#ffe1ad"]] },
+  "brightness": 0.86,
+  "layout": {
+    "maxDial": 226,
+    "dialPadding": 6,
+    "breakpoints": [
+      { "max": 339, "head": 36, "reserved": 142 },
+      { "max": 409, "head": 40, "reserved": 158 },
+      { "head": 44, "reserved": 174 }
+    ]
+  },
+  "background": {
+    "linear": { "angle": 155, "stops": [[0, "#090604"], [0.63, "#030201"], [1, "#060302"]] },
+    "radial": { "cx": 0.5, "cy": 0.43, "stop": 0.57, "color": "#a15d2a", "alpha": 0.11 },
+    "ambient": {
+      "stops": [[0, "#a06531", 0.1607843137254902], [0.56, "#85562d", 0.06274509803921569], [1, "#85562d", 0]]
+    }
+  }
+}

@@ -18,5 +18,8 @@
 | Vite | 8.1.5 | MIT |
 | TypeScript | 5.9.3 | Apache-2.0 |
 | Vitest | 4.1.10 | MIT |
+| [NanoOldSong-A](https://github.com/Hansha2011/NanoOldSong) | 1.3, UI subset | [Author's terms](ui/public/fonts/Song-A-LICENSE.txt) |
+| [Noto Serif SC](https://fonts.google.com/specimen/Noto+Serif+SC) | UI subset | [SIL OFL 1.1](ui/public/fonts/Serif-SC-OFL.txt) |
+| [EB Garamond](https://fonts.google.com/specimen/EB+Garamond) | UI subset | [SIL OFL 1.1](ui/public/fonts/Garamond-OFL.txt) |
 
 The portable package includes runtime license and notice texts in `licenses/`. The UI dependency tree is recorded in [package-lock.json](ui/package-lock.json).

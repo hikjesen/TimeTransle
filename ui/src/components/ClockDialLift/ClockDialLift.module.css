@@ -1,37 +1,27 @@
-/* Hover-lift styles for the dial. See ClockDialLift.tsx for behavior. */
-
 .liftScope {
   display: grid;
-  width: fit-content;
-  margin-inline: auto;
-  filter: brightness(0.86);
-  transform: translateY(0);
-  transition:
-    transform 180ms cubic-bezier(0.23, 1, 0.32, 1),
-    filter 180ms ease-out;
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+}
+
+.liftScope svg {
+  filter: brightness(.86);
+  transition: transform 180ms cubic-bezier(.23, 1, .32, 1), filter 180ms ease-out;
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .liftScope:hover {
+  .liftScope:not([data-hover-locked]) svg:hover {
     filter: brightness(1.06);
-    transform: translateY(-3px);
+    transform: translateY(var(--lift, -3px));
   }
 }
 
-/* Pointer capture can drop :hover while dragging past the dial bounds, so a
-   press pins the lifted state until release regardless of the hover state. */
-.liftScope.dragging {
+/* Pointer capture keeps the dial raised while the hand moves beyond its rim. */
+.dragging:not([data-hover-locked]) svg {
   filter: brightness(1.06);
-  transform: translateY(-3px);
+  transform: translateY(var(--lift, -3px));
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .liftScope {
-    transform: none;
-    transition: filter 120ms ease-out;
-  }
-
-  .liftScope.dragging {
-    transform: none;
-  }
+  .liftScope svg { --lift: 0px; transition: filter 120ms ease-out; }
 }

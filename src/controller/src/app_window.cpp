@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <charconv>
 #include <commdlg.h>
+#include <dwmapi.h>
 #include <format>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -23,6 +24,7 @@ constexpr wchar_t start_document[] =
 constexpr wchar_t webview2_download_page[] =
     L"https://developer.microsoft.com/microsoft-edge/webview2/";
 constexpr UINT_PTR target_monitor_timer = 1;
+constexpr UINT_PTR paint_timeout_timer = 2;
 constexpr UINT target_monitor_period_ms = 250;
 constexpr UINT worker_update = WM_APP + 3;
 constexpr UINT pick_launch_executable = WM_APP + 4;
@@ -218,19 +220,30 @@ int AppWindow::run() {
         reinterpret_cast<LPARAM>(small_icon));
     if (!shortcuts_.install(window_, settings_.shortcuts)) log_line("controller", "Shortcuts unavailable");
     scanner_ = std::jthread([this](std::stop_token stop) { scan_loop(stop); });
-    ShowWindow(window_, show_command_);
-    UpdateWindow(window_);
+    const DWORD no_border = DWMWA_COLOR_NONE;
+    DwmSetWindowAttribute(window_, DWMWA_BORDER_COLOR, &no_border, sizeof(no_border));
+    const DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
+    DwmSetWindowAttribute(window_, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
+    // Trigger WM_NCCALCSIZE before WebView2 creation so initial client bounds match the full square.
+    SetWindowPos(window_, nullptr, 0, 0, 0, 0,
+        SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
     initialize_webview();
 
     MSG message{};
     while (true) {
-        const auto result = GetMessageW(&message, nullptr, 0, 0);
-        if (result == -1) {
-            return 12;
+        HANDLE thread = splash_ ? splash_->thread_handle() : nullptr;
+        const auto result = MsgWaitForMultipleObjectsEx(thread ? 1 : 0, thread ? &thread : nullptr, INFINITE,
+                                                        QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (result == WAIT_FAILED) return 12;
+        if (thread && result == WAIT_OBJECT_0) {
+            // A failed renderer can exit before its posted notification is dispatched.
+            if (!startup_complete_) finish_startup(false);
+            splash_.reset();
+            if (closing_) DestroyWindow(window_);
+            continue;
         }
-        if (result == 0) {
-            return static_cast<int>(message.wParam);
-        }
+        if (!PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) continue;
+        if (message.message == WM_QUIT) return static_cast<int>(message.wParam);
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
@@ -271,7 +284,27 @@ LRESULT AppWindow::handle_message(
     const WPARAM w_parameter,
     const LPARAM l_parameter) {
     switch (message) {
+        case WM_NCCALCSIZE:
+            // Keep the resizable system window and its taskbar behavior, but own the full client area.
+            if (native_status_.empty()) return 0;
+            break;
+        case WM_SYSCOMMAND:
+            if ((w_parameter & 0xfff0) == SC_MAXIMIZE) return 0;
+            break;
+        case WM_MOVE:
+            if (splash_ && !startup_complete_) {
+                RECT bounds{};
+                GetWindowRect(window_, &bounds);
+                SetWindowPos(splash_->popup(), nullptr, bounds.left, bounds.top, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            if (webview_controller_) webview_controller_->NotifyParentWindowPositionChanged();
+            break;
         case WM_SIZE:
+            if (splash_ && !startup_complete_ && (w_parameter == SIZE_MINIMIZED ||
+                LOWORD(l_parameter) != splash_->side() || HIWORD(l_parameter) != splash_->side())) {
+                finish_startup(false);
+            }
             resize_webview();
             return 0;
         case WM_GETMINMAXINFO: {
@@ -292,6 +325,7 @@ LRESULT AppWindow::handle_message(
                 *reinterpret_cast<RECT*>(l_parameter));
             return TRUE;
         case WM_DPICHANGED: {
+            if (splash_) finish_startup(false);
             const auto* suggested =
                 reinterpret_cast<const RECT*>(l_parameter);
             const auto width = suggested->right - suggested->left;
@@ -307,7 +341,37 @@ LRESULT AppWindow::handle_message(
                 SWP_NOACTIVATE | SWP_NOZORDER);
             return 0;
         }
+        case StartupSplash::message: {
+            if (!splash_ || startup_complete_) return 0;
+            using Signal = StartupSplash::Signal;
+            switch (static_cast<Signal>(w_parameter)) {
+                case Signal::primed:
+                    if (SetWindowPos(splash_->popup(), nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE |
+                                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
+                        splash_->begin();
+                    } else {
+                        finish_startup(false);
+                    }
+                    break;
+                case Signal::opaque:
+                    plate_opaque_ = true;
+                    try_prepare_window();
+                    break;
+                case Signal::settled:
+                    dial_settled_ = true;
+                    finish_startup(true);
+                    break;
+                case Signal::failed:
+                    finish_startup(false);
+                    break;
+            }
+            return 0;
+        }
         case WM_TIMER:
+            if (w_parameter == paint_timeout_timer) {
+                window_painted(true);
+                return 0;
+            }
             if (w_parameter == target_monitor_timer && target_process_.valid() &&
                 WaitForSingleObject(target_process_.get(), 0) == WAIT_OBJECT_0) {
                 const bool had_slots = std::any_of(savestate_view_.slots.begin(), savestate_view_.slots.end(),
@@ -336,6 +400,13 @@ LRESULT AppWindow::handle_message(
         case WM_PAINT:
             paint_native_status();
             return 0;
+        case WM_CLOSE:
+            if (splash_) {
+                closing_ = true;
+                finish_startup(false);
+                return 0;
+            }
+            break;
         case WM_DESTROY:
             save_placement();
             {
@@ -344,7 +415,8 @@ LRESULT AppWindow::handle_message(
             }
             scanner_.request_stop();
             if (scanner_.joinable()) scanner_.join();
-            end_session(true);
+            if (savestate_view_.commit_failed) client_.terminate_target();
+            end_session(!savestate_view_.commit_failed);
             if (launcher_.joinable()) launcher_.join();
             {
                 std::lock_guard lock(updates_mutex_);
@@ -362,6 +434,51 @@ LRESULT AppWindow::handle_message(
     return DefWindowProcW(window_, message, w_parameter, l_parameter);
 }
 
+void AppWindow::show_window() {
+    window_shown_ = true;
+    if (webview_controller_ && native_status_.empty()) {
+        webview_controller_->put_IsVisible(TRUE);
+        resize_webview();
+    }
+    ShowWindow(window_, show_command_);
+    UpdateWindow(window_);
+    if (splash_) splash_->window_shown();
+}
+
+void AppWindow::try_prepare_window() {
+    if (!plate_opaque_ || !web_ready_ || window_shown_ || startup_complete_) return;
+    const BOOL disabled = TRUE;
+    DwmSetWindowAttribute(window_, DWMWA_TRANSITIONS_FORCEDISABLED, &disabled, sizeof(disabled));
+    show_window();
+    if (startup_complete_) return; // ShowWindow can synchronously change the size or DPI.
+    post({{"type", "prepareWindow"}});
+    if (!SetTimer(window_, paint_timeout_timer, 500, nullptr)) window_painted(true);
+}
+
+void AppWindow::window_painted(bool timeout) {
+    if (!window_shown_ || web_painted_ || startup_complete_ || !splash_) return;
+    KillTimer(window_, paint_timeout_timer);
+    web_painted_ = true;
+    splash_->web_painted(timeout);
+    finish_startup(true);
+}
+
+void AppWindow::finish_startup(bool animate) {
+    if (startup_complete_ || (animate && !(window_shown_ && web_painted_ && dial_settled_))) return;
+    startup_complete_ = true;
+    KillTimer(window_, paint_timeout_timer);
+    if (!closing_ && !window_shown_) show_window();
+    if (web_ready_ && document_uri_ != start_document) {
+        post({{"type", "revealWindow"}, {"animate", animate}});
+    }
+    if (splash_) {
+        ShowWindow(splash_->popup(), SW_HIDE);
+        const BOOL disabled = FALSE;
+        DwmSetWindowAttribute(window_, DWMWA_TRANSITIONS_FORCEDISABLED, &disabled, sizeof(disabled));
+        splash_->stop();
+    }
+}
+
 void AppWindow::initialize_webview() {
     if (const auto exe = executable_path()) ui_directory_ = exe->parent_path() / L"resources" / L"ui";
     std::error_code error;
@@ -376,6 +493,13 @@ void AppWindow::initialize_webview() {
         fail_webview(L"无法创建 WebView2 用户数据目录。");
         return;
     }
+
+    if (!elevated_target_ && (show_command_ == SW_SHOWNORMAL || show_command_ == SW_SHOW ||
+                              show_command_ == SW_SHOWNOACTIVATE || show_command_ == SW_SHOWDEFAULT)) {
+        splash_ = StartupSplash::create(window_);
+    }
+    document_uri_ = start_document;
+    if (splash_) document_uri_ += L"?splash=1";
 
     const auto result = CreateCoreWebView2EnvironmentWithOptions(
         nullptr,
@@ -428,6 +552,11 @@ void AppWindow::initialize_webview() {
 
 void AppWindow::configure_webview() {
     resize_webview();
+    // Hidden parent windows make WebView2 start with IsVisible=FALSE; keep it enabled so it renders before ShowWindow.
+    if (native_status_.empty()) webview_controller_->put_IsVisible(TRUE);
+    ComPtr<ICoreWebView2Controller2> controller2;
+    if (SUCCEEDED(webview_controller_.As(&controller2)))
+        controller2->put_DefaultBackgroundColor({255, 3, 2, 1});
 
     ComPtr<ICoreWebView2Settings> settings;
     if (FAILED(webview_->get_Settings(&settings)) ||
@@ -444,6 +573,9 @@ void AppWindow::configure_webview() {
         return;
     }
 
+    ComPtr<ICoreWebView2Settings9> settings9;
+    if (SUCCEEDED(settings.As(&settings9))) settings9->put_IsNonClientRegionSupportEnabled(TRUE);
+
     ComPtr<ICoreWebView2_3> webview3;
     if (FAILED(webview_.As(&webview3)) ||
         FAILED(webview3->SetVirtualHostNameToFolderMapping(
@@ -459,7 +591,7 @@ void AppWindow::configure_webview() {
         return;
     }
 
-    if (FAILED(webview_->Navigate(start_document))) {
+    if (FAILED(webview_->Navigate(document_uri_.c_str()))) {
         fail_webview(L"无法打开本地界面。");
     }
 }
@@ -479,7 +611,7 @@ bool AppWindow::register_webview_handlers() {
                     return S_OK;
                 }
                 const CoTaskMemString uri{raw_uri};
-                if (std::wstring_view{uri.get()} != start_document) {
+                if (std::wstring_view{uri.get()} != document_uri_) {
                     args->put_Cancel(TRUE);
                 }
                 return S_OK;
@@ -560,12 +692,16 @@ bool AppWindow::register_webview_handlers() {
            SUCCEEDED(process_failed_result);
 }
 void AppWindow::fail_webview(const std::wstring_view message) {
-    end_session(true);
+    if (savestate_view_.commit_failed) client_.terminate_target();
+    end_session(!savestate_view_.commit_failed);
     native_status_.assign(message);
+    finish_startup(false);
     if (webview_controller_ != nullptr) {
         webview_controller_->put_IsVisible(FALSE);
     }
     if (window_ != nullptr) {
+        SetWindowPos(window_, nullptr, 0, 0, 0, 0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
         InvalidateRect(window_, nullptr, TRUE);
     }
 }
@@ -607,41 +743,19 @@ void AppWindow::resize_webview() const {
 }
 
 void AppWindow::paint_native_status() const {
-    static constexpr std::array<std::wstring_view, 4>
-        startup_messages{
-            L"正在向无限光祈祷...",
-            L"正在翻译新的故事...",
-            L"正在接受大她者的凝视...",
-            L"正在手冲咖啡...",
-        };
-    static const auto startup_message = startup_messages[
-        static_cast<std::size_t>(
-            GetTickCount64() % startup_messages.size())];
-
     PAINTSTRUCT paint{};
     const auto device = BeginPaint(window_, &paint);
-    if (device == nullptr) {
-        return;
-    }
+    if (!device) return;
     RECT bounds{};
     GetClientRect(window_, &bounds);
-    FillRect(
-        device,
-        &bounds,
-        reinterpret_cast<HBRUSH>(
-            GetStockObject(BLACK_BRUSH)));
-    SetBkMode(device, TRANSPARENT);
-    SetTextColor(device, RGB(238, 208, 162));
-    const auto text = native_status_.empty()
-                          ? startup_message
-                          : std::wstring_view{native_status_};
-    DrawTextW(
-        device,
-        text.data(),
-        static_cast<int>(text.size()),
-        &bounds,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE |
-            DT_END_ELLIPSIS);
+    SetDCBrushColor(device, RGB(3, 2, 1));
+    FillRect(device, &bounds, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    if (!native_status_.empty()) {
+        SetBkMode(device, TRANSPARENT);
+        SetTextColor(device, RGB(238, 208, 162));
+        InflateRect(&bounds, -16, -16);
+        DrawTextW(device, native_status_.c_str(), -1, &bounds, DT_CENTER | DT_WORDBREAK);
+    }
     EndPaint(window_, &paint);
 }
 
@@ -682,7 +796,7 @@ void AppWindow::handle_web_message(ICoreWebView2WebMessageReceivedEventArgs* arg
     LPWSTR raw{};
     if (FAILED(args->get_Source(&raw))) return;
     CoTaskMemString source(raw);
-    if (!source || std::wstring_view(source.get()) != start_document) return;
+    if (!source || std::wstring_view(source.get()) != document_uri_) return;
     if (FAILED(args->get_WebMessageAsJson(&raw))) return;
     CoTaskMemString body(raw);
     if (!body) return;
@@ -701,6 +815,30 @@ void AppWindow::dispatch(const Json& message) {
         post_settings();
         post_status();
         if (auto target = std::exchange(elevated_target_, std::nullopt)) attach(*target);
+    } else if (type == "windowReady") {
+        web_ready_ = true;
+        if (startup_complete_) {
+            // The GPU may have failed before the covered document subscribed.
+            if (document_uri_ != start_document) post({{"type", "revealWindow"}, {"animate", false}});
+            return;
+        }
+        if (splash_) splash_->window_ready();
+        if (!splash_ || message.value("plain", false)) finish_startup(false);
+        else try_prepare_window();
+    } else if (type == "windowPainted") {
+        window_painted(false);
+    } else if (type == "minimizeWindow") {
+        PostMessageW(window_, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+    } else if (type == "closeWindow") {
+        PostMessageW(window_, WM_CLOSE, 0, 0);
+    } else if (type == "startResize") {
+        const int edge = message.at("edge").get<int>();
+        if (edge >= WMSZ_LEFT && edge <= WMSZ_BOTTOMRIGHT) {
+            // Leave the WebView callback before entering Windows' modal sizing loop.
+            ReleaseCapture();
+            PostMessageW(window_, WM_NCLBUTTONDOWN, static_cast<WPARAM>(HTLEFT + edge - 1),
+                         static_cast<LPARAM>(GetMessagePos()));
+        }
     } else if (type == "listProcesses") {
         request_scan();
     } else if (type == "launchSoftware") {

@@ -8,29 +8,9 @@ import {
 import { ClockDial } from '../ClockDial/ClockDial';
 import styles from './ClockDialLift.module.css';
 
-/**
- * ClockDialLift — hover-interactive dial, the dial actually rendered by
- * App.tsx since 0.1.4. The original ClockDial files are untouched; this
- * wrapper owns the resting dim and the hover lift.
- *
- * Behavior (implemented in ClockDialLift.module.css):
- * - resting state is dimmer than before: brightness(0.86);
- * - hovering with a fine pointer lifts the whole dial by -3px and brightens
- *   it to brightness(1.06);
- * - pointer leave restores the resting state;
- * - while a press is active, a `dragging` class pins the lifted state: the
- *   dial drag uses pointer capture, and capture can drop :hover once the
- *   pointer leaves the dial bounds, which would otherwise flash the dimmed
- *   resting style mid-drag;
- * - prefers-reduced-motion: no lift, only a fast brightness transition.
- *
- * Preview without the native app: npm run dev ->
- * http://localhost:5173/lift-preview.html
- */
+export type ClockDialLiftProps = ComponentProps<typeof ClockDial> & { hoverLocked?: boolean };
 
-export type ClockDialLiftProps = ComponentProps<typeof ClockDial>;
-
-export function ClockDialLift(props: ClockDialLiftProps) {
+export function ClockDialLift({ hoverLocked, ...props }: ClockDialLiftProps) {
   const [pressed, setPressed] = useState(false);
 
   // Press may start on the dial and end anywhere (pointer capture retargets
@@ -49,13 +29,14 @@ export function ClockDialLift(props: ClockDialLiftProps) {
   }, [pressed]);
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button === 0) {
+    if (event.button === 0 && event.target instanceof Element && event.target.closest('svg')) {
       setPressed(true);
     }
   };
 
   return (
     <div
+      data-hover-locked={hoverLocked || undefined}
       className={
         pressed ? `${styles.liftScope} ${styles.dragging}` : styles.liftScope
       }

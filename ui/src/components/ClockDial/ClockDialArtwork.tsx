@@ -9,6 +9,7 @@ import {
   createConnectorPaths,
   linkedHourAngle,
 } from './geometry';
+import dial from './dial.json';
 import styles from './ClockDialArtwork.module.css';
 
 const connectorPaths = createConnectorPaths();
@@ -28,7 +29,7 @@ export function ClockDialArtwork({
   minuteAngle,
   paint,
   includeHubVoid = false,
-  hubVoidFill = '#050302',
+  hubVoidFill = dial.hub.voidColor,
 }: ClockDialArtworkProps) {
   const hourAngle = linkedHourAngle(minuteAngle);
 
@@ -40,6 +41,7 @@ export function ClockDialArtwork({
         cx={DIAL_CENTER}
         cy={DIAL_CENTER}
         r={OUTER_RING_RADIUS}
+        strokeWidth={dial.rings.outer[1]}
         stroke={paint}
       />
       <circle
@@ -48,6 +50,7 @@ export function ClockDialArtwork({
         cx={DIAL_CENTER}
         cy={DIAL_CENTER}
         r={MIDDLE_RING_RADIUS}
+        strokeWidth={dial.rings.middle[1]}
         stroke={paint}
       />
       {connectorPaths.map((path, index) => (
@@ -55,6 +58,7 @@ export function ClockDialArtwork({
           className={styles.connector}
           data-connector-angle={CONNECTOR_ANGLES_DEGREES[index]}
           d={path}
+          strokeWidth={dial.connector.width}
           key={`connector-${String(CONNECTOR_ANGLES_DEGREES[index])}`}
           stroke={paint}
         />
@@ -64,11 +68,13 @@ export function ClockDialArtwork({
         cx={DIAL_CENTER}
         cy={DIAL_CENTER}
         r={INNER_RING_RADIUS}
+        strokeWidth={dial.rings.inner[1]}
         stroke={paint}
       />
 
       <g
         className={styles.minuteHand}
+        strokeWidth={dial.hands.width}
         data-minute-pointer
         transform={rotation(minuteAngle)}
       >
@@ -79,6 +85,7 @@ export function ClockDialArtwork({
       </g>
       <g
         className={styles.hourHand}
+        strokeWidth={dial.hands.width}
         data-hour-pointer
         transform={rotation(hourAngle)}
       >
@@ -92,7 +99,7 @@ export function ClockDialArtwork({
         className={styles.hub}
         cx={DIAL_CENTER}
         cy={DIAL_CENTER}
-        r="20"
+        r={dial.hub.radius}
         fill={paint}
       />
       {includeHubVoid ? (
@@ -100,7 +107,7 @@ export function ClockDialArtwork({
           className={styles.hubVoid}
           cx={DIAL_CENTER}
           cy={DIAL_CENTER}
-          r="8"
+          r={dial.hub.voidRadius}
           fill={hubVoidFill}
         />
       ) : null}

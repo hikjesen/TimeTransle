@@ -2,6 +2,7 @@
 #include "hook_client.hpp"
 #include "shortcut_manager.hpp"
 #include "software_launcher.hpp"
+#include "startup_splash.hpp"
 #include <wrl.h>
 #include <WebView2.h>
 #include <nlohmann/json.hpp>
@@ -28,6 +29,10 @@ private:
     void fail_webview(std::wstring_view message);
     void fail_webview_runtime(std::wstring_view message);
     void resize_webview() const;
+    void show_window();
+    void try_prepare_window();
+    void window_painted(bool timeout);
+    void finish_startup(bool animate);
     void paint_native_status() const;
     void post(const nlohmann::json& message);
     void post_status();
@@ -49,6 +54,15 @@ private:
     HINSTANCE instance_;
     int show_command_;
     HWND window_{};
+    std::unique_ptr<StartupSplash> splash_;
+    std::wstring document_uri_;
+    bool plate_opaque_{};
+    bool web_ready_{};
+    bool window_shown_{};
+    bool web_painted_{};
+    bool dial_settled_{};
+    bool startup_complete_{};
+    bool closing_{};
     std::optional<TargetIdentity> elevated_target_;
     SettingsStore store_;
     AppSettings settings_{store_.load()};

@@ -186,6 +186,9 @@ $nativeLicenses = @(
 )
 
 $noticeRows = [System.Collections.Generic.List[string]]::new()
+$noticeRows.Add('NanoOldSong-A v1.3 (Time Song subset) | resources/ui/fonts/Song-A-LICENSE.txt')
+$noticeRows.Add('Noto Serif SC (Time Serif subset) | SIL OFL 1.1 | resources/ui/fonts/Serif-SC-OFL.txt')
+$noticeRows.Add('EB Garamond (Time Garamond subset) | SIL OFL 1.1 | resources/ui/fonts/Garamond-OFL.txt')
 if (Test-Path -LiteralPath $runtimeSource -PathType Container) {
     $noticeRows.Add('DXVK 2.7.1 | zlib | https://github.com/doitsujin/dxvk')
     $noticeRows.Add('Mesa3D (Lavapipe / llvmpipe) 26.3.1 | MIT | https://www.mesa3d.org/')

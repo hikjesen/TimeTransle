@@ -26,6 +26,7 @@ import {
   speedToAngle,
 } from './speedMapping';
 import { ClockDialArtwork } from './ClockDialArtwork';
+import dial from './dial.json';
 import styles from './ClockDial.module.css';
 
 const movementThreshold = 9;
@@ -55,6 +56,7 @@ interface ClockDialProps {
   paused: boolean;
   onPreview(value: number): void;
   onCommit(value: number): void;
+  onEdit?: () => void;
 }
 
 function pointAngle(
@@ -106,6 +108,7 @@ export function ClockDial({
   paused,
   onPreview,
   onCommit,
+  onEdit,
 }: ClockDialProps) {
   const id = useId().replaceAll(':', '');
   const svgRef = useRef<SVGSVGElement>(null);
@@ -337,7 +340,7 @@ export function ClockDial({
         <svg
           ref={svgRef}
           className={styles.svg}
-          viewBox="0 0 512 512"
+          viewBox={dial.viewBox.join(' ')}
           role="slider"
           tabIndex={0}
           aria-label="时间倍率"
@@ -354,40 +357,16 @@ export function ClockDial({
         >
           <defs>
             <linearGradient
-              id={`${id}-halo-paint`}
-              gradientUnits="userSpaceOnUse"
-              x1="0"
-              y1="64"
-              x2="0"
-              y2="448"
-            >
-              <stop offset="0" stopColor="#8f552d" />
-              <stop offset="0.58" stopColor="#c98245" />
-              <stop offset="1" stopColor="#e29a58" />
-            </linearGradient>
-            <linearGradient
-              id={`${id}-soft-paint`}
-              gradientUnits="userSpaceOnUse"
-              x1="0"
-              y1="64"
-              x2="0"
-              y2="448"
-            >
-              <stop offset="0" stopColor="#bc8d63" />
-              <stop offset="0.52" stopColor="#e5b77f" />
-              <stop offset="1" stopColor="#f6d19d" />
-            </linearGradient>
-            <linearGradient
               id={`${id}-core-paint`}
               gradientUnits="userSpaceOnUse"
               x1="0"
-              y1="64"
+              y1={dial.core.y1}
               x2="0"
-              y2="448"
+              y2={dial.core.y2}
             >
-              <stop offset="0" stopColor="#c69a73" />
-              <stop offset="0.48" stopColor="#e7c092" />
-              <stop offset="1" stopColor="#ffe1ad" />
+              {dial.core.stops.map(([offset, color]) => (
+                <stop key={offset} offset={offset} stopColor={String(color)} />
+              ))}
             </linearGradient>
             <filter
               id={`${id}-halo`}
@@ -397,7 +376,7 @@ export function ClockDial({
               height="148%"
               colorInterpolationFilters="sRGB"
             >
-              <feGaussianBlur stdDeviation="17" />
+              <feGaussianBlur stdDeviation={dial.halo.blur} />
             </filter>
             <filter
               id={`${id}-glow`}
@@ -407,28 +386,30 @@ export function ClockDial({
               height="124%"
               colorInterpolationFilters="sRGB"
             >
-              <feGaussianBlur stdDeviation="4.5" />
+              <feGaussianBlur stdDeviation={dial.softGlow.blur} />
             </filter>
           </defs>
 
           <g
             className={`${styles.layer} ${styles.halo}`}
+            opacity={dial.halo.opacity}
             filter={`url(#${id}-halo)`}
             aria-hidden="true"
           >
             <ClockDialArtwork
               minuteAngle={initialMinuteAngle}
-              paint={`url(#${id}-halo-paint)`}
+              paint={dial.halo.color}
             />
           </g>
           <g
             className={`${styles.layer} ${styles.softGlow}`}
+            opacity={dial.softGlow.opacity}
             filter={`url(#${id}-glow)`}
             aria-hidden="true"
           >
             <ClockDialArtwork
               minuteAngle={initialMinuteAngle}
-              paint={`url(#${id}-soft-paint)`}
+              paint={dial.softGlow.color}
             />
           </g>
           <g className={`${styles.layer} ${styles.core}`} aria-hidden="true">
@@ -467,12 +448,12 @@ export function ClockDial({
       </div>
 
       <figcaption className={styles.readout}>
-        <span className={styles.valueLine}>
+        <button type="button" className={styles.valueLine} onClick={onEdit} aria-label="设置精确倍率">
           <output ref={readoutRef} aria-live="off">
             {formatSpeed(value)}
           </output>
           <span aria-hidden="true">×</span>
-        </span>
+        </button>
         <span id={`${id}-dial-help`} className={styles.visuallyHidden}>
           使用方向键调整倍率，Shift 加速，Alt 精细调整。
         </span>

@@ -59,6 +59,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
 };
 
 export type UiMessage =
+  | { type: 'minimizeWindow' | 'closeWindow' | 'windowPainted' }
+  | { type: 'windowReady'; plain?: boolean }
+  | { type: 'startResize'; edge: number }
   | { type: 'init' | 'listProcesses' | 'detach' | 'step' | 'reset' | 'relaunchElevated' | 'openLogs' | 'terminateTarget' }
   | { type: 'attach'; pid: number; creationTime: string }
   | { type: 'launchSoftware'; path?: string }
@@ -99,6 +102,8 @@ export interface StatusMessage {
 }
 
 export type NativeMessage =
+  | { type: 'prepareWindow' }
+  | { type: 'revealWindow'; animate?: boolean }
   | StatusMessage
   | { type: 'processList'; processes: ProcessSummary[] }
   | { type: 'processIcons'; icons: Record<string, string> }

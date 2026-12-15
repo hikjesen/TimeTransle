@@ -1,16 +1,18 @@
-export const DIAL_SIZE = 512;
-export const DIAL_CENTER = DIAL_SIZE / 2;
-export const OUTER_RING_RADIUS = 179;
-export const MIDDLE_RING_RADIUS = 156;
-export const INNER_RING_RADIUS = 110;
-export const MINUTE_HAND_LENGTH = 107;
-export const HOUR_HAND_LENGTH = 104;
+import dial from './dial.json';
+
+export const DIAL_CENTER = dial.center;
+export const DIAL_SIZE = DIAL_CENTER * 2;
+export const OUTER_RING_RADIUS = dial.rings.outer[0]!;
+export const MIDDLE_RING_RADIUS = dial.rings.middle[0]!;
+export const INNER_RING_RADIUS = dial.rings.inner[0]!;
+export const MINUTE_HAND_LENGTH = dial.hands.minute;
+export const HOUR_HAND_LENGTH = dial.hands.hour;
 export const MINUTE_REFERENCE_ANGLE_DEGREES = 0;
-export const HOUR_REFERENCE_ANGLE_DEGREES = 90;
-export const HOUR_LINKAGE_RATIO = 1 / 12;
-export const CONNECTOR_INNER_RADIUS = 154;
-export const CONNECTOR_OUTER_RADIUS = 181;
-export const CONNECTOR_ANGLES_DEGREES = [0, 90, 180, 270] as const;
+export const HOUR_REFERENCE_ANGLE_DEGREES = dial.hands.hourReference;
+export const HOUR_LINKAGE_RATIO = dial.hands.hourRatio;
+export const CONNECTOR_INNER_RADIUS = dial.connector.inner;
+export const CONNECTOR_OUTER_RADIUS = dial.connector.outer;
+export const CONNECTOR_ANGLES_DEGREES = dial.connector.angles;
 
 export interface DialPoint {
   x: number;

@@ -9,27 +9,6 @@
   stroke-linejoin: round;
 }
 
-.outerRing {
-  stroke-width: 13;
-}
-
-.middleRing {
-  stroke-width: 9;
-}
-
-.connector {
-  stroke-width: 9;
-}
-
-.innerRing {
-  stroke-width: 7;
-}
-
-.minuteHand path,
-.hourHand path {
-  stroke-width: 9;
-}
-
 .hub {
   stroke: none;
 }
