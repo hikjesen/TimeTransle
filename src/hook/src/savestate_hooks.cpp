@@ -34,10 +34,12 @@ using Microsoft::WRL::ComPtr;
 using SleepFn = decltype(&Sleep);
 SleepFn sleep_real{};
 decltype(&GetTickCount64) tick_real{};
-FreezeAudio freeze_audio{};
+FreezeClocks freeze_clocks{};
 std::atomic<bool> enabled_{}, ready_{};
 std::uint64_t list_rva{};
-UniqueHandle ev_req, ev_parked, ev_park_wake, ev_present_gate_go, shared_map, watcher;
+UniqueHandle ev_req, ev_parked, ev_park_wake, ev_present_gate_go, shared_map, watcher, ev_watcher_stop;
+wchar_t g_windows_dir[MAX_PATH]{};
+std::size_t g_windows_dir_len{};
 SavestateSharedState* shared{};
 SRWLOCK park_lock = SRWLOCK_INIT;
 
@@ -46,6 +48,7 @@ using ReAllocateHeap = PVOID (NTAPI*)(PVOID, ULONG, PVOID, SIZE_T);
 using FreeHeap = BOOLEAN (NTAPI*)(PVOID, ULONG, PVOID);
 using SizeHeap = SIZE_T (NTAPI*)(PVOID, ULONG, PVOID);
 PVOID (NTAPI* create_heap)(ULONG, PVOID, SIZE_T, SIZE_T, PVOID, PVOID){};
+PVOID (NTAPI* destroy_heap)(PVOID){};
 AllocateHeap alloc_heap{};
 ReAllocateHeap realloc_heap{};
 FreeHeap free_heap{};
@@ -69,62 +72,71 @@ struct MappedName {
 };
 MappedName windows_path{};
 
-struct HeapSegment {
-    std::atomic<std::uintptr_t> base{}, end{};
-};
-HeapSegment g_rb_segments[2048];
-std::atomic<std::size_t> segment_count{};
-std::atomic<HANDLE> g_rb_private_heaps[128]{};
-
 void forget_heap_base(std::uintptr_t base) noexcept {
-    const auto count = segment_count.load();
-    for (std::size_t i = 0; i < count; ++i) {
-        auto& slot = g_rb_segments[i].base;
-        auto expected = base;
-        if (slot.load() == base) slot.compare_exchange_strong(expected, 0);
+    const auto key = static_cast<LONG64>(base);
+    const LONG count = InterlockedCompareExchange(&shared->rb_segment_count, 0, 0);
+    for (LONG i = 0; i < count; ++i) {
+        _InterlockedCompareExchange64(&shared->rb_segments[i].base, 0, key);
+        _InterlockedCompareExchange64(&shared->rb_segments[i].base, 0, key | 1);
     }
-    for (auto& heap : g_rb_private_heaps) {
-        auto expected = reinterpret_cast<HANDLE>(base);
-        if (heap.load() == expected) heap.compare_exchange_strong(expected, nullptr);
+    for (auto& heap : shared->rb_private_heaps)
+        _InterlockedCompareExchange64(&heap, 0, key);
+}
+
+RbSegmentEntry* begin_free_segment(std::uintptr_t base) noexcept {
+    if (!shared || base <= 2 || (base & 1)) return nullptr;
+    const auto key = static_cast<LONG64>(base);
+    const LONG count = InterlockedCompareExchange(&shared->rb_segment_count, 0, 0);
+    for (LONG i = 0; i < count; ++i) {
+        auto& segment = shared->rb_segments[i];
+        if (_InterlockedCompareExchange64(&segment.base, key | 1, key) == key) return &segment;
     }
+    return nullptr;
+}
+
+void finish_free_segment(RbSegmentEntry* segment, std::uintptr_t base, bool succeeded) noexcept {
+    if (!segment) return;
+    const auto key = static_cast<LONG64>(base);
+    _InterlockedCompareExchange64(&segment->base, succeeded ? 0 : key, key | 1);
 }
 
 void track_segment(std::uintptr_t base, SIZE_T size) noexcept {
-    // VirtualFreeEx in the controller bypasses the target's release hook.
-    for (std::size_t i = 0; i < std::size(g_rb_segments); ++i) {
-        auto& segment = g_rb_segments[i];
-        auto old = segment.base.load();
-        if (old == 1 || (old && alloc_track_find(shared, old))) continue;
-        // Claim the slot before publishing the new pair of bounds.
-        if (!segment.base.compare_exchange_strong(old, 1)) continue;
-        segment.end.store(base + size);
-        segment.base.store(base);
-        auto count = segment_count.load();
-        while (count <= i && !segment_count.compare_exchange_weak(count, i + 1)) {}
+    for (std::size_t i = 0; i < rb_segment_capacity; ++i) {
+        auto& segment = shared->rb_segments[i];
+        if (_InterlockedCompareExchange64(&segment.base, 1, 0) != 0) continue;
+        segment.end = static_cast<std::uint64_t>(base) + size;
+        InterlockedExchange64(&segment.base, static_cast<LONG64>(base));
+        const auto limit = static_cast<LONG>(i + 1);
+        LONG count = InterlockedCompareExchange(&shared->rb_segment_count, 0, 0);
+        while (count < limit) {
+            const LONG old = InterlockedCompareExchange(&shared->rb_segment_count, limit, count);
+            if (old == count) break;
+            count = old;
+        }
         return;
     }
     shared_set_health_flag(shared, health_alloc_track_overflow);
 }
 
 bool is_rollback_block(const void* ptr) noexcept {
-    if (!ptr) return false;
+    if (!ptr || !shared) return false;
     const auto address = reinterpret_cast<std::uintptr_t>(ptr);
-    const auto count = segment_count.load();
-    for (std::size_t i = 0; i < count; ++i) {
-        const auto& segment = g_rb_segments[i];
-        const auto base = segment.base.load();
-        if (base > 1 && address >= base && address < segment.end.load() &&
-            base == segment.base.load() && alloc_track_find(shared, base)) return true;
+    const LONG count = InterlockedCompareExchange(&shared->rb_segment_count, 0, 0);
+    for (LONG i = 0; i < count; ++i) {
+        auto& segment = shared->rb_segments[i];
+        const auto base = _InterlockedCompareExchange64(&segment.base, 0, 0);
+        if (base > 1 && !(base & 1) && address >= static_cast<std::uint64_t>(base) && address < segment.end &&
+            base == _InterlockedCompareExchange64(&segment.base, 0, 0)) return true;
     }
     return false;
 }
 
-bool is_rb_private_heap(HANDLE heap) noexcept {
-    if (!heap || heap == g_process_heap) return false;
-    for (const auto& entry : g_rb_private_heaps) {
-        if (entry.load(std::memory_order_relaxed) == heap) return true;
-    }
-    return false;
+volatile LONG64* private_heap_slot(HANDLE heap) noexcept {
+    if (!heap || heap == g_process_heap || !shared) return nullptr;
+    const auto key = static_cast<LONG64>(reinterpret_cast<std::uintptr_t>(heap));
+    for (auto& entry : shared->rb_private_heaps)
+        if (_InterlockedCompareExchange64(&entry, 0, 0) == key) return &entry;
+    return nullptr;
 }
 
 bool track_heap(HANDLE heap, bool redirected) noexcept {
@@ -139,10 +151,9 @@ bool track_heap(HANDLE heap, bool redirected) noexcept {
         track_segment(base, end - base);
         return true;
     }
-    for (auto& entry : g_rb_private_heaps) {
-        HANDLE empty{};
-        if (entry.compare_exchange_strong(empty, heap)) return true;
-    }
+    const auto key = static_cast<LONG64>(reinterpret_cast<std::uintptr_t>(heap));
+    for (auto& entry : shared->rb_private_heaps)
+        if (_InterlockedCompareExchange64(&entry, key, 0) == 0) return true;
     return false;
 }
 
@@ -255,6 +266,7 @@ struct ModuleRange {
 SRWLOCK module_lock = SRWLOCK_INIT;
 ModuleRange module_cache[512];
 std::size_t module_count{};
+std::atomic<std::uint64_t> module_cache_gen{0};
 
 CallerModule classify_module(UNICODE_STRING path) noexcept {
     const bool in_windows = prefix_matches(&windows_path.name, &path, TRUE) != FALSE;
@@ -285,6 +297,7 @@ CallerModule classify_module(UNICODE_STRING path) noexcept {
 void invalidate_module(void* image) noexcept {
     const auto base = reinterpret_cast<std::uintptr_t>(image);
     AcquireSRWLockExclusive(&module_lock);
+    module_cache_gen.fetch_add(1, std::memory_order_relaxed);
     auto* end = module_cache + module_count;
     auto* it = std::lower_bound(module_cache, end, base,
         [](const ModuleRange& m, auto value) { return m.base < value; });
@@ -312,6 +325,7 @@ CallerModule caller_module(void* pc) noexcept {
 }
 
 __declspec(noinline) CallerModule resolve_module(void* pc) noexcept {
+    const auto gen = module_cache_gen.load(std::memory_order_relaxed);
     // A DLL may already be allocating in DllMain. Resolve it without loader APIs.
     MEMORY_BASIC_INFORMATION mbi{};
     if (query_memory(GetCurrentProcess(), pc, 0, &mbi, sizeof(mbi), nullptr) < 0)
@@ -330,7 +344,8 @@ __declspec(noinline) CallerModule resolve_module(void* pc) noexcept {
     auto* last = module_cache + module_count;
     auto* pos = std::lower_bound(module_cache, last, base,
         [](const ModuleRange& m, auto value) { return m.base < value; });
-    if (module_count < std::size(module_cache) && (pos == last || pos->base != base)) {
+    if (gen == module_cache_gen.load(std::memory_order_relaxed) &&
+        module_count < std::size(module_cache) && (pos == last || pos->base != base)) {
         std::move_backward(pos, last, last + 1);
         *pos = {base, end, role};
         ++module_count;
@@ -384,10 +399,18 @@ PVOID NTAPI hooked_create_heap(ULONG flags, PVOID base, SIZE_T reserve, SIZE_T c
     return heap;
 }
 
+PVOID NTAPI hooked_destroy_heap(PVOID heap) {
+    auto* slot = private_heap_slot(heap);
+    const auto result = destroy_heap(heap);
+    if (slot && !result)
+        _InterlockedCompareExchange64(slot, 0, static_cast<LONG64>(reinterpret_cast<std::uintptr_t>(heap)));
+    return result;
+}
+
 PVOID NTAPI hooked_alloc_heap(PVOID heap, ULONG flags, SIZE_T size) {
-    if (!enabled_.load(std::memory_order_relaxed)) return alloc_heap(heap, flags, size);
     if (heap == g_rollback_heap) return with_heap_op(rollback_op, alloc_heap, heap, flags, size);
-    if (is_rb_private_heap(heap)) return with_heap_op(private_op, alloc_heap, heap, flags, size);
+    if (!enabled_.load(std::memory_order_relaxed)) return alloc_heap(heap, flags, size);
+    if (private_heap_slot(heap)) return with_heap_op(private_op, alloc_heap, heap, flags, size);
     if (classify_current_thread() != ThreadDomain::rollback) return alloc_heap(heap, flags, size);
     // Keep re-entrant ntdll allocations (e.g. RtlpProcessHeapsInsert during RtlCreateHeap) live.
     if (heap_op_flags()) return with_heap_op(live_op, alloc_heap, heap, flags, size);
@@ -431,7 +454,7 @@ PVOID NTAPI hooked_realloc_heap(PVOID heap, ULONG flags, PVOID ptr, SIZE_T size)
     if (is_rollback_block(ptr))
         return with_heap_op(rollback_op, realloc_heap, g_rollback_heap, flags & ~HEAP_NO_SERIALIZE, ptr, size);
     // RtlpReAllocateHeap must allocate any replacement from the original heap.
-    return with_heap_op(is_rb_private_heap(heap) ? private_op : live_op, realloc_heap, heap, flags, ptr, size);
+    return with_heap_op(private_heap_slot(heap) ? private_op : live_op, realloc_heap, heap, flags, ptr, size);
 }
 
 bool install_heap_hooks() {
@@ -444,6 +467,7 @@ bool install_heap_hooks() {
     };
     // Keep all trampolines even on partial apply. Routing starts only after the batch succeeds.
     return queue("RtlCreateHeap", hooked_create_heap, create_heap) &&
+           queue("RtlDestroyHeap", hooked_destroy_heap, destroy_heap) &&
            queue("RtlAllocateHeap", hooked_alloc_heap, alloc_heap) &&
            queue("RtlReAllocateHeap", hooked_realloc_heap, realloc_heap) &&
            queue("RtlFreeHeap", hooked_free_heap, free_heap) &&
@@ -514,6 +538,23 @@ PRTL_CRITICAL_SECTION_DEBUG contend_for_debug_info(CRITICAL_SECTION& cs) {
     return debug;
 }
 
+bool is_list_head(LIST_ENTRY* node) {
+    const auto proc = GetCurrentProcess();
+    LIST_ENTRY links{}, next{};
+    if (!ReadProcessMemory(proc, node, &links, sizeof(links), nullptr) ||
+        !ReadProcessMemory(proc, links.Flink, &next, sizeof(next), nullptr) || next.Blink != node) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(node);
+    const auto expected_debug = address - 2 * sizeof(void*);
+    CRITICAL_SECTION* cs{};
+    PRTL_CRITICAL_SECTION_DEBUG debug{};
+    if (!ReadProcessMemory(proc, reinterpret_cast<void*>(address - sizeof(void*)), &cs, sizeof(cs), nullptr))
+        return false;
+    const auto cs_addr = reinterpret_cast<std::uintptr_t>(cs);
+    return !cs || cs_addr == expected_debug ||
+           !ReadProcessMemory(proc, cs, &debug, sizeof(debug), nullptr) ||
+           reinterpret_cast<std::uintptr_t>(debug) != expected_debug;
+}
+
 std::uint64_t discover_list_rva() {
     const auto ntdll = GetModuleHandleW(L"ntdll.dll");
     CRITICAL_SECTION cs;
@@ -525,7 +566,7 @@ std::uint64_t discover_list_rva() {
             HMODULE owner{};
             if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                   reinterpret_cast<LPCWSTR>(node), &owner) && owner == ntdll) {
+                                   reinterpret_cast<LPCWSTR>(node), &owner) && owner == ntdll && is_list_head(node)) {
                 rva = reinterpret_cast<std::uintptr_t>(node) - reinterpret_cast<std::uintptr_t>(ntdll);
                 break;
             }
@@ -543,6 +584,11 @@ using CreateThreadEx = NTSTATUS (NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, HANDLE, PV
 AllocateVirtualMemory allocate_virtual_memory{};
 FreeVirtualMemory free_virtual_memory{};
 CreateThreadEx create_thread_ex{};
+decltype(&NtCreateFile) nt_create_file{};
+decltype(&NtOpenFile) nt_open_file{};
+decltype(&NtClose) nt_close{};
+decltype(&ReadFile) real_read_file{};
+SRWLOCK file_reclaim_lock = SRWLOCK_INIT;
 decltype(&SleepConditionVariableSRW) sleep_srw{};
 decltype(&SleepConditionVariableCS) sleep_cs{};
 decltype(&WaitOnAddress) wait_on_address{};
@@ -567,13 +613,89 @@ struct HookScope {
     }
 };
 
+NTSTATUS close_claimed_file(FileLedgerEntry& entry, HANDLE handle, LONG previous) noexcept {
+    const auto status = nt_close(handle);
+    if (status >= 0) {
+        InterlockedExchange64(&entry.handle, 0);
+        entry.generation = 0;
+        InterlockedExchange(&entry.slot_mask, 0);
+        InterlockedDecrement(&shared->file_live_count);
+        InterlockedExchange(&entry.state, file_state_empty);
+    } else {
+        InterlockedExchange(&entry.state, previous);
+    }
+    return status;
+}
+
+void drain_reclaimable_files(bool force_deferred) noexcept {
+    if (!shared || !nt_close) return;
+    if (force_deferred) AcquireSRWLockExclusive(&file_reclaim_lock);
+    else if (!TryAcquireSRWLockExclusive(&file_reclaim_lock)) return;
+    for (auto& entry : shared->file_entries) {
+        const LONG state = InterlockedCompareExchange(&entry.state, 0, 0);
+        if (force_deferred && state == file_state_live) InterlockedExchange(&entry.slot_mask, 0);
+        if (state != file_state_reclaim && !(force_deferred && state == file_state_deferred)) continue;
+        if (InterlockedCompareExchange(&entry.state, file_state_claiming, state) != state) continue;
+        const auto raw = static_cast<std::uintptr_t>(_InterlockedCompareExchange64(&entry.handle, 0, 0));
+        close_claimed_file(entry, reinterpret_cast<HANDLE>(raw), state);
+    }
+    ReleaseSRWLockExclusive(&file_reclaim_lock);
+}
+
+void maybe_track_file(HANDLE handle, ACCESS_MASK access, ULONG share, ULONG disposition, ULONG options) {
+    constexpr ACCESS_MASK writes = FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | WRITE_DAC | WRITE_OWNER |
+                                   GENERIC_WRITE | GENERIC_ALL;
+    if (!enabled_.load(std::memory_order_acquire) || !shared || !handle || handle == INVALID_HANDLE_VALUE ||
+        !(access & (FILE_READ_DATA | GENERIC_READ)) || (access & writes) || !(share & FILE_SHARE_READ) ||
+        !(options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)) ||
+        (options & (FILE_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE)) || disposition != FILE_OPEN) return;
+    HookScope scope;
+    if (scope.nested || classify_current_thread() != ThreadDomain::rollback ||
+        GetFileType(handle) != FILE_TYPE_DISK) return;
+    drain_reclaimable_files(false);
+    file_ledger_add(shared, reinterpret_cast<std::uintptr_t>(handle));
+}
+
+NTSTATUS NTAPI hooked_nt_create_file(PHANDLE file, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes,
+                                     PIO_STATUS_BLOCK io, PLARGE_INTEGER size, ULONG file_attributes,
+                                     ULONG share, ULONG disposition, ULONG options, PVOID ea, ULONG ea_size) {
+    const auto status = nt_create_file(file, access, attributes, io, size, file_attributes,
+                                       share, disposition, options, ea, ea_size);
+    if (status >= 0 && file) maybe_track_file(*file, access, share, disposition, options);
+    return status;
+}
+
+NTSTATUS NTAPI hooked_nt_open_file(PHANDLE file, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes,
+                                   PIO_STATUS_BLOCK io, ULONG share, ULONG options) {
+    const auto status = nt_open_file(file, access, attributes, io, share, options);
+    if (status >= 0 && file) maybe_track_file(*file, access, share, FILE_OPEN, options);
+    return status;
+}
+
+NTSTATUS NTAPI hooked_nt_close(HANDLE handle) {
+    if (!shared || !handle || handle == INVALID_HANDLE_VALUE ||
+        !InterlockedCompareExchange(&shared->file_live_count, 0, 0)) return nt_close(handle);
+    auto* entry = file_ledger_find(shared, reinterpret_cast<std::uintptr_t>(handle));
+    if (!entry) return nt_close(handle);
+    const LONG state = InterlockedCompareExchange(&entry->state, 0, 0);
+    if (state == file_state_deferred || state == file_state_reclaim) return static_cast<NTSTATUS>(0xC0000008L);
+    if (state == file_state_live) {
+        const bool pinned = InterlockedCompareExchange(&entry->slot_mask, 0, 0) != 0;
+        const LONG next = pinned ? file_state_deferred : file_state_claiming;
+        const LONG old = InterlockedCompareExchange(&entry->state, next, file_state_live);
+        if (old == file_state_live) return pinned ? 0 : close_claimed_file(*entry, handle, file_state_live);
+        if (old == file_state_deferred || old == file_state_reclaim) return static_cast<NTSTATUS>(0xC0000008L);
+    }
+    return nt_close(handle);
+}
+
 NTSTATUS NTAPI hooked_allocate_virtual_memory(HANDLE proc, PVOID* base, ULONG_PTR zero_bits,
                                                PSIZE_T size, ULONG type, ULONG protect) {
     HookScope scope;
     const PVOID requested_base = base ? *base : nullptr;
     const NTSTATUS status = allocate_virtual_memory(proc, base, zero_bits, size, type, protect);
     const bool new_reservation = (type & MEM_RESERVE) != 0 || (!requested_base && (type & MEM_COMMIT) != 0);
-    if (enabled_.load() && proc == GetCurrentProcess() && status >= 0 && new_reservation &&
+    if (g_rollback_heap && proc == GetCurrentProcess() && status >= 0 && new_reservation &&
         base && *base && size && *size) {
         const auto op = heap_op_flags();
         const auto address = reinterpret_cast<std::uintptr_t>(*base);
@@ -582,9 +704,9 @@ NTSTATUS NTAPI hooked_allocate_virtual_memory(HANDLE proc, PVOID* base, ULONG_PT
         if (op & rollback_op) {
             alloc_track_insert(shared, address, *size);
             track_segment(address, *size);
-        } else if ((op & private_op) ||
+        } else if (enabled_.load() && ((op & private_op) ||
                    (!scope.nested && !(op & live_op) && classify_current_thread() == ThreadDomain::rollback &&
-                    caller_is_rollback_code(_ReturnAddress()))) {
+                    caller_is_rollback_code(_ReturnAddress())))) {
             alloc_track_insert(shared, address, *size);
         }
     }
@@ -593,18 +715,23 @@ NTSTATUS NTAPI hooked_allocate_virtual_memory(HANDLE proc, PVOID* base, ULONG_PT
 
 NTSTATUS NTAPI hooked_free_virtual_memory(HANDLE proc, PVOID* base, PSIZE_T size, ULONG type) {
     HookScope scope;
-    if (enabled_.load() && proc == GetCurrentProcess() && (type & MEM_RELEASE) && base && *base) {
+    if (g_rollback_heap && proc == GetCurrentProcess() && (type & MEM_RELEASE) && base && *base) {
         const auto address = reinterpret_cast<std::uintptr_t>(*base);
-        if (auto* pin = pin_table_find(shared, address)) {
+        auto* pin = enabled_.load() ? pin_table_find(shared, address) : nullptr;
+        if (pin) {
             SIZE_T zero{};
             const NTSTATUS status = free_virtual_memory(proc, base, size ? size : &zero, MEM_DECOMMIT);
             if (status >= 0) InterlockedExchange(&pin->state, static_cast<LONG>(pin_state_parked));
             return status;
         }
+        auto* slot = alloc_track_begin_free(shared, address);
+        auto* segment = begin_free_segment(address);
         const NTSTATUS status = free_virtual_memory(proc, base, size, type);
+        alloc_track_finish_free(shared, slot, address, status >= 0);
+        finish_free_segment(segment, address, status >= 0);
         if (status >= 0) {
-            alloc_track_erase(shared, address);
-            forget_heap_base(address);
+            const auto key = static_cast<LONG64>(address);
+            for (auto& heap : shared->rb_private_heaps) _InterlockedCompareExchange64(&heap, 0, key);
         }
         return status;
     }
@@ -627,7 +754,6 @@ NTSTATUS NTAPI hooked_create_thread_ex(PHANDLE thread, ACCESS_MASK access, PVOID
                                         SIZE_T zero_bits, SIZE_T stack_size, SIZE_T maximum_stack_size,
                                         PVOID attribute_list) {
     ThreadDomain child_domain = ThreadDomain::unknown;
-    bool start_suspended = false;
     if (enabled_.load() && proc == GetCurrentProcess()) {
         const ThreadDomain creator_domain = classify_current_thread();
         const auto address = reinterpret_cast<std::uintptr_t>(start);
@@ -641,13 +767,13 @@ NTSTATUS NTAPI hooked_create_thread_ex(PHANDLE thread, ACCESS_MASK access, PVOID
                     creator_domain == ThreadDomain::rollback || creator_domain == ThreadDomain::tool;
                 child_domain = non_system_creator && is_crt_thread_trampoline(mapped.name)
                     ? ThreadDomain::rollback : ThreadDomain::system;
-                start_suspended = child_domain == ThreadDomain::rollback && !(flags & 1U);
             } else {
                 child_domain = ThreadDomain::rollback;
             }
         }
     }
-    if (start_suspended) {
+    const bool start_suspended = child_domain != ThreadDomain::unknown && !(flags & 1U);
+    if (child_domain != ThreadDomain::unknown) {
         flags |= 1U;
         access |= THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION;
     }
@@ -655,7 +781,8 @@ NTSTATUS NTAPI hooked_create_thread_ex(PHANDLE thread, ACCESS_MASK access, PVOID
                                               zero_bits, stack_size, maximum_stack_size, attribute_list);
     if (status >= 0 && thread && *thread && child_domain != ThreadDomain::unknown) {
         const DWORD tid = GetThreadId(*thread);
-        if (tid) thread_domain_set(shared, tid, child_domain);
+        if (!thread_domain_register(shared, tid, child_domain))
+            shared_set_health_flag(shared, health_alloc_track_overflow);
         if (start_suspended) ResumeThread(*thread);
     }
     return status;
@@ -680,6 +807,12 @@ void checkpoint_park() noexcept {
     const DWORD error = GetLastError();
     checkpoint_park_spin(GetCurrentThreadId());
     SetLastError(error);
+}
+
+BOOL WINAPI hooked_read_file(HANDLE file, LPVOID buffer, DWORD size, LPDWORD read, LPOVERLAPPED overlapped) {
+    if (enabled_.load(std::memory_order_relaxed) && shared && parking() && is_rollback_thread() &&
+        caller_is_rollback_code(_ReturnAddress())) checkpoint_park();
+    return real_read_file(file, buffer, size, read, overlapped);
 }
 
 struct WaitBudget {
@@ -792,7 +925,10 @@ DWORD wait_handles(DWORD count, const HANDLE* handles, DWORD ms, bool append, bo
     for (;;) {
         if (append) {
             const DWORD result = extended(combined, budget.remaining);
-            if (result == WAIT_FAILED) return original(budget.remaining);
+            if (result == WAIT_FAILED) {
+                append = false;
+                continue;
+            }
             if (messages && result == WAIT_OBJECT_0 + count + 1) return WAIT_OBJECT_0 + count;
             if (result != WAIT_OBJECT_0 + count) return result;
             budget.charge(0);
@@ -854,6 +990,10 @@ bool install_system_hooks() {
            install_hook(std::bit_cast<void*>(allocate_fn), hooked_allocate_virtual_memory, allocate_virtual_memory) &&
            install_hook(std::bit_cast<void*>(free_fn), hooked_free_virtual_memory, free_virtual_memory) &&
            install_hook(std::bit_cast<void*>(create_thread_fn), hooked_create_thread_ex, create_thread_ex) &&
+           install_hook(std::bit_cast<void*>(GetProcAddress(ntdll, "NtClose")), hooked_nt_close, nt_close) &&
+           install_hook(std::bit_cast<void*>(GetProcAddress(ntdll, "NtCreateFile")), hooked_nt_create_file, nt_create_file) &&
+           install_hook(std::bit_cast<void*>(GetProcAddress(ntdll, "NtOpenFile")), hooked_nt_open_file, nt_open_file) &&
+           install_hook(kernel_proc("ReadFile"), hooked_read_file, real_read_file) &&
            install_hook(kernel_proc("SleepConditionVariableSRW"), hooked_sleep_srw, sleep_srw) &&
            install_hook(kernel_proc("SleepConditionVariableCS"), hooked_sleep_cs, sleep_cs) &&
            install_hook(kernel_proc("WaitOnAddress"), hooked_wait_on_address, wait_on_address) &&
@@ -866,13 +1006,14 @@ bool park_requested() {
     return WaitForSingleObject(ev_req.get(), 0) == WAIT_OBJECT_0;
 }
 
-bool wait_for_blits() {
-    const auto start = tick_real();
-    while (InterlockedCompareExchange(&shared->in_flight_blt, 0, 0) != 0) {
-        if (tick_real() - start >= 500) return false;
+bool wait_for_blits(const auto& still_current) {
+    const auto deadline = tick_real() + 500;
+    while (still_current()) {
+        if (!InterlockedCompareExchange(&shared->in_flight_blt, 0, 0)) return true;
+        if (tick_real() >= deadline) break;
         sleep_real(1);
     }
-    return true;
+    return false;
 }
 
 void open_present_gate() {
@@ -888,52 +1029,59 @@ void park_at_clean_boundary(Drain&& drain) {
         maybe_park_if_requested();
         return;
     }
-    const auto fail = [](LONG result) {
+    const LONG my_gen = InterlockedCompareExchange(&shared->barrier_req_gen, 0, 0);
+    const auto still_current = [&] {
+        return enabled_.load(std::memory_order_acquire) && park_requested() &&
+               InterlockedCompareExchange(&shared->barrier_req_gen, 0, 0) == my_gen;
+    };
+    const auto acknowledge = [&](LONG result) {
+        if (!still_current()) return false;
         InterlockedExchange(&shared->park_result, result);
+        InterlockedExchange(&shared->barrier_ack_gen, my_gen);
         SetEvent(ev_parked.get());
-        ReleaseSRWLockExclusive(&park_lock);
+        return true;
     };
     // The renderer may need StretchBlt to complete its drain.
-    if (!drain()) return fail(1);
-    if (!wait_for_blits()) {
-        open_present_gate();
-        return fail(2);
+    const bool drained = drain(still_current);
+    const bool blits_idle = drained && wait_for_blits(still_current);
+    if (blits_idle) {
+        InterlockedExchange(&shared->present_gate_closing, 1);
+        ResetEvent(ev_present_gate_go.get());
     }
-    InterlockedExchange(&shared->present_gate_closing, 1);
-    ResetEvent(ev_present_gate_go.get());
-    if (!wait_for_blits()) {
+    if (!blits_idle || !wait_for_blits(still_current)) {
         open_present_gate();
-        return fail(2);
+        if (acknowledge(drained ? 2 : 1)) InterlockedExchange(&shared->barrier_done_gen, my_gen);
+        ReleaseSRWLockExclusive(&park_lock);
+        return;
     }
-    freeze_audio(true);
-    InterlockedExchange(&shared->park_result, 0);
+    freeze_clocks(true);
     InterlockedExchange(&shared->park_threads, 1);
     SetEvent(ev_park_wake.get());
     wake_all_wait_addresses();
-    // The controller may have timed out while drain() was still running.
-    if (park_requested()) {
-        HANDLE handles[256];
-        const auto count = GetProcessHeaps(static_cast<DWORD>(std::size(handles)), handles);
-        if (!count || count > std::size(handles)) {
-            shared_set_health_flag(shared, health_alloc_track_overflow);
-        } else {
-            for (DWORD i = 0; i < count; ++i)
-                shared->live_heaps[i] = reinterpret_cast<std::uintptr_t>(handles[i]);
-            InterlockedExchange(&shared->live_heap_count, static_cast<LONG>(count));
-        }
-        SetEvent(ev_parked.get());
+    HANDLE handles[256];
+    const auto count = GetProcessHeaps(static_cast<DWORD>(std::size(handles)), handles);
+    if (!count || count > std::size(handles)) {
+        shared_set_health_flag(shared, health_alloc_track_overflow);
     } else {
+        for (DWORD i = 0; i < count; ++i)
+            shared->live_heaps[i] = reinterpret_cast<std::uintptr_t>(handles[i]);
+        InterlockedExchange(&shared->live_heap_count, static_cast<LONG>(count));
+    }
+    if (!acknowledge(0)) {
         ResetEvent(ev_park_wake.get());
         InterlockedExchange(&shared->park_threads, 0);
-        freeze_audio(false);
+        freeze_clocks(false);
         open_present_gate();
         ReleaseSRWLockExclusive(&park_lock);
         return;
     }
     ReleaseSRWLockExclusive(&park_lock);
     checkpoint_park();
-    freeze_audio(false);
+    drain_reclaimable_files(false);
+    freeze_clocks(false);
     open_present_gate();
+    // A load restores the saved stack, including its old my_gen. The shared ack stays current.
+    InterlockedExchange(&shared->barrier_done_gen, InterlockedCompareExchange(&shared->barrier_ack_gen, 0, 0));
 }
 
 using Present9 = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
@@ -946,12 +1094,14 @@ decltype(&SwapBuffers) swap_buffers{};
 using GlFinish = void (APIENTRY*)();
 GlFinish gl_finish{};
 
-bool drain_d3d9(IDirect3DDevice9* device) {
+bool drain_d3d9(IDirect3DDevice9* device, const auto& still_current) {
+    if (!still_current()) return false;
+    const auto deadline = tick_real() + 500;
     ComPtr<IDirect3DQuery9> query;
     if (FAILED(device->CreateQuery(D3DQUERYTYPE_EVENT, &query)) || FAILED(query->Issue(D3DISSUE_END)))
         return false;
     BOOL done{};
-    for (int i = 0; i < 500; ++i) {
+    while (still_current() && tick_real() < deadline) {
         const auto result = query->GetData(&done, sizeof(done), D3DGETDATA_FLUSH);
         if (result != S_FALSE) return result == S_OK;
         sleep_real(1);
@@ -959,7 +1109,9 @@ bool drain_d3d9(IDirect3DDevice9* device) {
     return false;
 }
 
-bool drain_d3d11(IDXGISwapChain* chain) {
+bool drain_d3d11(IDXGISwapChain* chain, const auto& still_current) {
+    if (!still_current()) return false;
+    const auto deadline = tick_real() + 500;
     ComPtr<ID3D11Device> device;
     if (FAILED(chain->GetDevice(IID_PPV_ARGS(device.GetAddressOf())))) return false;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -970,7 +1122,7 @@ bool drain_d3d11(IDXGISwapChain* chain) {
     if (FAILED(device->CreateQuery(&desc, &query))) return false;
     ctx->End(query.Get());
     BOOL done{};
-    for (int i = 0; i < 500; ++i) {
+    while (still_current() && tick_real() < deadline) {
         const auto result = ctx->GetData(query.Get(), &done, sizeof(done), 0);
         if (result != S_FALSE) return result == S_OK;
         sleep_real(1);
@@ -980,26 +1132,30 @@ bool drain_d3d11(IDXGISwapChain* chain) {
 
 HRESULT STDMETHODCALLTYPE hooked_present9(IDirect3DDevice9* self, const RECT* src, const RECT* dst,
                                            HWND wnd, const RGNDATA* dirty) {
-    if (enabled_.load() && park_requested()) park_at_clean_boundary([&] { return drain_d3d9(self); });
+    if (enabled_.load() && park_requested())
+        park_at_clean_boundary([&](const auto& current) { return drain_d3d9(self, current); });
     return present9(self, src, dst, wnd, dirty);
 }
 
 HRESULT STDMETHODCALLTYPE hooked_present9ex(IDirect3DDevice9Ex* self, const RECT* src, const RECT* dst,
                                              HWND wnd, const RGNDATA* dirty, DWORD flags) {
-    if (enabled_.load() && park_requested()) park_at_clean_boundary([&] { return drain_d3d9(self); });
+    if (enabled_.load() && park_requested())
+        park_at_clean_boundary([&](const auto& current) { return drain_d3d9(self, current); });
     return present9ex(self, src, dst, wnd, dirty, flags);
 }
 
 HRESULT STDMETHODCALLTYPE hooked_present11(IDXGISwapChain* chain, UINT interval, UINT flags) {
-    if (enabled_.load() && park_requested()) park_at_clean_boundary([&] { return drain_d3d11(chain); });
+    if (enabled_.load() && park_requested())
+        park_at_clean_boundary([&](const auto& current) { return drain_d3d11(chain, current); });
     return present11(chain, interval, flags);
 }
 
 BOOL WINAPI hooked_swap_buffers(HDC dc) {
     if (enabled_.load() && park_requested()) {
-        park_at_clean_boundary([] {
+        park_at_clean_boundary([](const auto& current) {
+            if (!current()) return false;
             gl_finish();
-            return true;
+            return current();
         });
     }
     return swap_buffers(dc);
@@ -1017,8 +1173,9 @@ MidiOutOpen midi_out_open{};
 
 MMRESULT WINAPI hooked_midi_out_open(LPHMIDIOUT output, UINT device, DWORD_PTR callback,
                                      DWORD_PTR instance, DWORD flags) {
-    if (enabled_.load()) shared_set_health_flag(shared, health_midi_active);
-    return midi_out_open(output, device, callback, instance, flags);
+    const auto result = midi_out_open(output, device, callback, instance, flags);
+    if (result == MMSYSERR_NOERROR && enabled_.load()) shared_set_health_flag(shared, health_midi_active);
+    return result;
 }
 
 using AlcOpenDevice = void* (__cdecl*)(const char*);
@@ -1040,28 +1197,32 @@ CreateCompatibleDcFn lvp_create_compatible_dc{};
 DeleteDcFn lvp_delete_dc{};
 std::atomic<bool> lvp_patch_started{};
 
+SRWLOCK dib_reclaim_lock = SRWLOCK_INIT;
+
 void drain_reclaimable_dibs() {
-    if (!shared) return;
+    if (!shared || !TryAcquireSRWLockExclusive(&dib_reclaim_lock)) return;
     // Delete DCs before bitmaps so bitmaps are deselected cleanly.
     for (const std::uint32_t pass_kind : {dib_kind_dc, dib_kind_bitmap}) {
-        for (auto& entry : shared->dib_entries) {
-            const LONG64 handle = _InterlockedCompareExchange64(&entry.hbitmap, 0, 0);
-            if (!handle || entry.kind != pass_kind) continue;
+        for (std::size_t i = 0; i < dib_ledger_capacity; ++i) {
+            auto& entry = shared->dib_entries[i];
+            const auto handle = _InterlockedCompareExchange64(&entry.hbitmap, 0, 0);
+            if (handle <= 1 || entry.kind != pass_kind) continue;
             if (InterlockedCompareExchange(&entry.delete_state, dib_delete_claiming, dib_delete_reclaim) !=
                 dib_delete_reclaim) continue;
             const auto raw = static_cast<std::uintptr_t>(handle);
-            entry.bits = 0;
-            entry.size = 0;
-            entry.kind = 0;
-            InterlockedExchange(&entry.slot_mask, 0);
-            InterlockedExchange(&entry.delete_state, dib_delete_live);
-            _InterlockedCompareExchange64(&entry.hbitmap, 0, handle);
-            if (pass_kind == dib_kind_dc && lvp_delete_dc)
-                lvp_delete_dc(reinterpret_cast<HDC>(raw));
-            else if (pass_kind == dib_kind_bitmap && lvp_delete_object)
-                lvp_delete_object(reinterpret_cast<HGDIOBJ>(raw));
+            const bool ok = pass_kind == dib_kind_dc
+                ? lvp_delete_dc && lvp_delete_dc(reinterpret_cast<HDC>(raw))
+                : lvp_delete_object && lvp_delete_object(reinterpret_cast<HGDIOBJ>(raw));
+            dib_ledger_finish_delete(shared, i, ok, dib_delete_reclaim);
         }
     }
+    ReleaseSRWLockExclusive(&dib_reclaim_lock);
+}
+
+void track_dib(std::uintptr_t handle, std::uintptr_t bits, std::uint64_t size, std::uint32_t kind) {
+    if (dib_ledger_add(shared, handle, bits, size, kind)) return;
+    drain_reclaimable_dibs();
+    if (!dib_ledger_add(shared, handle, bits, size, kind)) shared_set_health_flag(shared, health_dib_changed);
 }
 
 BOOL WINAPI hooked_lvp_stretch_blt(HDC destination, int x, int y, int width, int height,
@@ -1072,8 +1233,12 @@ BOOL WINAPI hooked_lvp_stretch_blt(HDC destination, int x, int y, int width, int
     for (;;) {
         if (enabled_.load(std::memory_order_acquire) &&
             InterlockedCompareExchange(&shared->present_gate_closing, 0, 0) != 0) {
-            if (!parking()) wait_multiple(2, gates, FALSE, 5000, FALSE);
-            maybe_park_if_requested();
+            const bool rollback = is_rollback_thread();
+            if (wait_multiple(rollback ? 2U : 1U, gates, FALSE, 5000, FALSE) == WAIT_FAILED) {
+                InterlockedIncrement(&shared->in_flight_blt);
+                break;
+            }
+            if (rollback) maybe_park_if_requested();
             continue;
         }
         InterlockedIncrement(&shared->in_flight_blt);
@@ -1108,31 +1273,37 @@ HBITMAP WINAPI hooked_lvp_create_dib_section(HDC dc, const BITMAPINFO* info, UIN
                 size = stride * absolute_height;
         }
         if (!size) size = header.biSizeImage;
-        dib_ledger_add(shared, reinterpret_cast<std::uintptr_t>(bitmap),
-                       reinterpret_cast<std::uintptr_t>(*bits), size, dib_kind_bitmap);
+        track_dib(reinterpret_cast<std::uintptr_t>(bitmap), reinterpret_cast<std::uintptr_t>(*bits),
+                  size, dib_kind_bitmap);
     }
     return bitmap;
 }
 
 BOOL WINAPI hooked_lvp_delete_object(HGDIOBJ object) {
     drain_reclaimable_dibs();
-    if (!dib_ledger_try_delete(shared, reinterpret_cast<std::uintptr_t>(object), dib_kind_bitmap))
-        return TRUE;
-    return lvp_delete_object(object);
+    std::size_t index{};
+    const auto action = dib_ledger_begin_delete(shared, reinterpret_cast<std::uintptr_t>(object), dib_kind_bitmap, index);
+    if (action == DibDeleteResult::deferred) return TRUE;
+    const BOOL ok = lvp_delete_object(object);
+    if (action == DibDeleteResult::claimed) dib_ledger_finish_delete(shared, index, ok != FALSE);
+    return ok;
 }
 
 HDC WINAPI hooked_lvp_create_compatible_dc(HDC dc) {
     drain_reclaimable_dibs();
     const HDC created = lvp_create_compatible_dc(dc);
-    if (created) dib_ledger_add(shared, reinterpret_cast<std::uintptr_t>(created), 0, 0, dib_kind_dc);
+    if (created) track_dib(reinterpret_cast<std::uintptr_t>(created), 0, 0, dib_kind_dc);
     return created;
 }
 
 BOOL WINAPI hooked_lvp_delete_dc(HDC dc) {
     drain_reclaimable_dibs();
-    if (!dib_ledger_try_delete(shared, reinterpret_cast<std::uintptr_t>(dc), dib_kind_dc))
-        return TRUE;
-    return lvp_delete_dc(dc);
+    std::size_t index{};
+    const auto action = dib_ledger_begin_delete(shared, reinterpret_cast<std::uintptr_t>(dc), dib_kind_dc, index);
+    if (action == DibDeleteResult::deferred) return TRUE;
+    const BOOL ok = lvp_delete_dc(dc);
+    if (action == DibDeleteResult::claimed) dib_ledger_finish_delete(shared, index, ok != FALSE);
+    return ok;
 }
 
 struct VkSurfaceFormatKHR {
@@ -1225,13 +1396,14 @@ void hook_vulkan_lvp(HMODULE module) {
                              hooked_lvp_instance_proc, lvp_instance_proc);
     if (auto proc = GetProcAddress(module, "vk_icdGetPhysicalDeviceProcAddr"))
         install_non_windows_hook(std::bit_cast<void*>(proc), hooked_lvp_physical_device_proc, lvp_physical_device_proc);
-    patch_imports(module, "gdi32.dll", {
+    const auto patched = patch_imports(module, "gdi32.dll", {
         {"StretchBlt", hooked_lvp_stretch_blt, &lvp_stretch_blt},
         {"CreateDIBSection", hooked_lvp_create_dib_section, &lvp_create_dib_section},
         {"DeleteObject", hooked_lvp_delete_object, &lvp_delete_object},
         {"CreateCompatibleDC", hooked_lvp_create_compatible_dc, &lvp_create_compatible_dc},
         {"DeleteDC", hooked_lvp_delete_dc, &lvp_delete_dc},
     });
+    if (patched != 5) lvp_patch_started.store(false);
 }
 
 std::atomic<HMODULE> pending_user32{};
@@ -1241,20 +1413,25 @@ std::atomic<HMODULE> pending_lvp{};
 std::atomic<HMODULE> pending_d3d11{};
 
 void install_pending_module_hooks() {
-    if (HMODULE user32 = pending_user32.exchange(nullptr, std::memory_order_acq_rel))
-        install_msg_wait(user32);
-    if (HMODULE winmm = pending_winmm.exchange(nullptr, std::memory_order_acq_rel)) {
+    const auto patch = [](std::atomic<HMODULE>& pending, auto install) {
+        const auto module = pending.exchange(nullptr, std::memory_order_acq_rel);
+        HMODULE owner{};
+        if (!module || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                           reinterpret_cast<LPCWSTR>(module), &owner)) return;
+        if (owner == module) install(owner);
+        FreeLibrary(owner);
+    };
+    patch(pending_user32, install_msg_wait);
+    patch(pending_winmm, [](HMODULE winmm) {
         install_hook(std::bit_cast<void*>(GetProcAddress(winmm, "midiOutOpen")),
-                hooked_midi_out_open, midi_out_open);
-    }
-    if (HMODULE aldrv = pending_aldrv.exchange(nullptr, std::memory_order_acq_rel)) {
+                     hooked_midi_out_open, midi_out_open);
+    });
+    patch(pending_aldrv, [](HMODULE aldrv) {
         install_hook(std::bit_cast<void*>(GetProcAddress(aldrv, "alcOpenDevice")),
-                hooked_alc_open_device, alc_open_device);
-    }
-    if (HMODULE lvp = pending_lvp.exchange(nullptr, std::memory_order_acq_rel))
-        hook_vulkan_lvp(lvp);
-    if (HMODULE d3d11 = pending_d3d11.exchange(nullptr, std::memory_order_acq_rel))
-        d3d11_bc7::hook_d3d11_exports(d3d11);
+                     hooked_alc_open_device, alc_open_device);
+    });
+    patch(pending_lvp, hook_vulkan_lvp);
+    patch(pending_d3d11, d3d11_bc7::hook_d3d11_exports);
 }
 
 void record_audio_module(HealthFlag flag, std::wstring_view path) {
@@ -1268,6 +1445,12 @@ void record_audio_module(HealthFlag flag, std::wstring_view path) {
         std::copy_n(path.data(), length, shared->health_diag_module);
         shared->health_diag_module[length] = L'\0';
     }
+}
+
+bool is_cached_windows_path(std::wstring_view path) noexcept {
+    const auto length = g_windows_dir_len;
+    return length && path.size() > length && _wcsnicmp(path.data(), g_windows_dir, length) == 0 &&
+           (path[length] == L'\\' || g_windows_dir[length - 1] == L'\\');
 }
 
 void inspect_loaded_module(HMODULE module, PCUNICODE_STRING base_name, std::wstring_view path) {
@@ -1284,17 +1467,17 @@ void inspect_loaded_module(HMODULE module, PCUNICODE_STRING base_name, std::wstr
     const bool dsound = module_name_is(base_name, L"dsound.dll");
     const bool aldrv = module_name_is(base_name, L"dsoal-aldrv.dll");
     if (dsound || aldrv) {
-        if (!is_windows_path(path)) {
+        if (!is_cached_windows_path(path)) {
             InterlockedExchange(&shared->dsoal_active, 1);
             if (aldrv && !alc_open_device) pending_aldrv.store(module, std::memory_order_release);
         } else if (dsound) {
             record_audio_module(health_foreign_audio_loaded, path);
         }
-    } else if (module_name_is(base_name, L"audioses.dll") && is_windows_path(path)) {
+    } else if (module_name_is(base_name, L"audioses.dll") && is_cached_windows_path(path)) {
         record_audio_module(health_audioses_loaded, path);
-    } else if (module_name_is(base_name, L"vulkan_lvp.dll") && !is_windows_path(path)) {
+    } else if (module_name_is(base_name, L"vulkan_lvp.dll") && !is_cached_windows_path(path)) {
         pending_lvp.store(module, std::memory_order_release);
-    } else if (module_name_is(base_name, L"d3d11.dll") && !is_windows_path(path)) {
+    } else if (module_name_is(base_name, L"d3d11.dll") && !is_cached_windows_path(path)) {
         pending_d3d11.store(module, std::memory_order_release);
     }
 }
@@ -1338,10 +1521,11 @@ VOID CALLBACK dll_notification(ULONG reason, const DllNotificationData* data, PV
         inspect_loaded_module(static_cast<HMODULE>(data->loaded.base), data->loaded.base_name, full_path);
     } else if (reason == 2) {
         invalidate_module(data->unloaded.base);
-        if (module_name_is(data->unloaded.base_name, L"vulkan_lvp.dll")) {
-            pending_lvp.store(nullptr);
-            lvp_patch_started.store(false);
+        for (auto* pending : {&pending_user32, &pending_winmm, &pending_aldrv, &pending_lvp, &pending_d3d11}) {
+            auto expected = static_cast<HMODULE>(data->unloaded.base);
+            pending->compare_exchange_strong(expected, nullptr);
         }
+        if (module_name_is(data->unloaded.base_name, L"vulkan_lvp.dll")) lvp_patch_started.store(false);
     }
 }
 
@@ -1468,12 +1652,16 @@ DWORD WINAPI watch_renderers(void*) {
             ready_.store(true);
             break;
         }
-        sleep_real(100);
+        if (WaitForSingleObject(ev_watcher_stop.get(), 100) != WAIT_TIMEOUT) break;
     }
     return 0;
 }
 
 }  // namespace
+
+void on_thread_detach() noexcept {
+    if (shared) thread_domain_erase(shared, GetCurrentThreadId());
+}
 
 bool is_rollback_thread() noexcept {
     if (!enabled_.load(std::memory_order_acquire)) return false;
@@ -1488,12 +1676,17 @@ void maybe_park_if_requested() noexcept {
     checkpoint_park();
 }
 
-bool enable(SleepFn real_sleep, decltype(&GetTickCount64) real_tick, FreezeAudio freeze) noexcept {
+bool enable(SleepFn real_sleep, decltype(&GetTickCount64) real_tick, FreezeClocks freeze) noexcept {
     if (enabled_.load()) return true;
     if (!real_sleep || !real_tick || !freeze || !open_objects()) return false;
+    if (!g_windows_dir_len) {
+        const UINT length = GetWindowsDirectoryW(g_windows_dir, MAX_PATH);
+        if (!length || length >= MAX_PATH) return false;
+        g_windows_dir_len = length;
+    }
     sleep_real = real_sleep;
     tick_real = real_tick;
-    freeze_audio = freeze;
+    freeze_clocks = freeze;
     if (!list_rva) list_rva = discover_list_rva();
     if (!list_rva || !prepare_heap() || !install_system_hooks() || !install_heap_hooks()) return false;
     thread_domain_set(shared, GetCurrentThreadId(), ThreadDomain::tool);
@@ -1513,19 +1706,23 @@ bool enable(SleepFn real_sleep, decltype(&GetTickCount64) real_tick, FreezeAudio
     }
     scan_loaded_modules();
     if (!ready_.load()) {
+        ev_watcher_stop.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        if (!ev_watcher_stop.valid()) {
+            disable();
+            return false;
+        }
         watcher.reset(CreateThread(nullptr, 0, watch_renderers, nullptr, 0, nullptr));
         if (!watcher.valid()) {
             disable();
             return false;
         }
-        const DWORD tid = GetThreadId(watcher.get());
-        if (tid) thread_domain_set(shared, tid, ThreadDomain::tool);
     }
     return true;
 }
 
 void disable() noexcept {
     const bool was_enabled = enabled_.exchange(false);
+    if (ev_watcher_stop.valid()) SetEvent(ev_watcher_stop.get());
     unregister_module_notifications();
     if (ev_req.valid()) ResetEvent(ev_req.get());
     if (shared) {
@@ -1533,14 +1730,17 @@ void disable() noexcept {
         ResetEvent(ev_park_wake.get());
         wake_all_wait_addresses();
         open_present_gate();
+        InterlockedExchange(&shared->barrier_done_gen,
+                            InterlockedCompareExchange(&shared->barrier_ack_gen, 0, 0));
     }
     if (watcher.valid()) {
         WaitForSingleObject(watcher.get(), INFINITE);
         watcher.reset();
     }
+    drain_reclaimable_files(true);
     if (was_enabled) {
         AcquireSRWLockExclusive(&park_lock);
-        freeze_audio(false);
+        freeze_clocks(false);
         ReleaseSRWLockExclusive(&park_lock);
     }
 }

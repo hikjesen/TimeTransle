@@ -68,6 +68,7 @@ struct AudioSink::Impl {
     UniqueHandle flush_event;
     std::atomic<std::uint64_t> flush_generation{0};
     std::atomic<std::uint64_t> reader_generation{0};
+    std::atomic<bool> pipe_connected{false};
     std::thread reader;
 
     ma_device device{};
@@ -189,7 +190,8 @@ struct AudioSink::Impl {
         const DWORD wait_result = WaitForMultipleObjects(payload ? 3 : 2, wait_handles, FALSE, INFINITE);
         if (wait_result == WAIT_OBJECT_0 + 2) {
             CancelIoEx(pipe.get(), &overlapped);
-            GetOverlappedResult(pipe.get(), &overlapped, &bytes_read, TRUE);
+            if (!GetOverlappedResult(pipe.get(), &overlapped, &bytes_read, TRUE) &&
+                GetLastError() != ERROR_OPERATION_ABORTED) return false;
             bytes_read = 0;
             return true;
         }
@@ -396,14 +398,19 @@ struct AudioSink::Impl {
         if (available != 0) ma_pcm_rb_seek_read(&ring, available);
     }
 
-    void flush() {
+    bool flush() {
         const auto generation = flush_generation.fetch_add(1) + 1;
         drain_ring();
-        if (!pipe.valid()) return;
+        if (!pipe.valid() || !pipe_connected.load(std::memory_order_acquire)) {
+            reader_generation.store(generation);
+            return true;
+        }
         SetEvent(flush_event.get());
-        const auto deadline = GetTickCount64() + 20;
-        while (reader_generation.load() != generation && GetTickCount64() < deadline) Sleep(1);
+        const auto deadline = GetTickCount64() + 200;
+        while (reader.joinable() && !stopping() && pipe_connected.load(std::memory_order_acquire) &&
+               reader_generation.load() != generation && GetTickCount64() < deadline) Sleep(1);
         drain_ring();
+        return reader_generation.load() == generation || !pipe_connected.load(std::memory_order_acquire);
     }
 
     void process_output(std::int16_t* output, ma_uint32 frame_count) {
@@ -502,6 +509,7 @@ struct AudioSink::Impl {
             if (read_wave_header(overlapped, format)) {
                 const bool audio_ready = configure_audio(format);
                 reader_generation.store(flush_generation.load());
+                pipe_connected.store(true, std::memory_order_release);
                 std::array<std::uint8_t, 8> carry{};
                 std::size_t carry_size = 0;
                 while (!stopping()) {
@@ -517,6 +525,7 @@ struct AudioSink::Impl {
                     }
                     if (audio_ready) process_payload(format, input.data(), bytes_read, carry, carry_size);
                 }
+                pipe_connected.store(false, std::memory_order_release);
             }
 
             DisconnectNamedPipe(pipe.get());
@@ -537,8 +546,8 @@ void AudioSink::stop() {
     if (impl_) impl_->stop();
 }
 
-void AudioSink::flush() {
-    impl_->flush();
+bool AudioSink::flush() {
+    return impl_->flush();
 }
 
 void AudioSink::set_paused(bool is_paused) {

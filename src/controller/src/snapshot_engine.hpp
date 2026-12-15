@@ -33,16 +33,18 @@ public:
     ~SnapshotEngine();
     bool attach_session(std::uint32_t pid, std::uint32_t main_tid = 0);
     void clear();
-    bool park_barrier(std::string& detail, std::uint32_t timeout_ms = 3000);
+    bool park_barrier(std::string& detail, std::uint32_t timeout_ms = 3000, HANDLE cancel = nullptr);
     void release_barrier();
     OperationResult save(std::size_t slot, std::int64_t virtual_qpc, std::int64_t audio_virtual_qpc,
-                         std::uint64_t cs_list_rva);
-    OperationResult load(std::size_t slot);
-    bool clear_slot(std::size_t slot);
+                         std::uint64_t cs_list_rva, HANDLE cancel = nullptr);
+    OperationResult load(std::size_t slot, HANDLE cancel = nullptr);
+    bool clear_slot(std::size_t slot, HANDLE cancel = nullptr);
     std::array<SlotInfo, slot_count> slot_info() const;
     std::uint32_t health_flags() const;
     std::uint64_t sys_heap_peak_bytes() const;
     bool has_commit_failure() const;
+    bool enter_commit_failure(std::string& detail);
+    bool target_exited() const;
     bool terminate_target();
 
 private:

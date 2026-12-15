@@ -82,6 +82,8 @@ struct Snapshot {
         DWORD file_index_high{};
         DWORD file_index_low{};
         LARGE_INTEGER pos{};
+        UniqueHandle dup_handle;
+        std::uint64_t generation{};
     };
     std::vector<SavedFilePos> file_positions;
     std::int64_t virtual_qpc{};
@@ -95,6 +97,14 @@ struct Snapshot {
     std::vector<SavedRegion> regions;
     std::vector<SavedThread> threads;
     std::vector<DibSnapshot> dibs;
+    std::vector<std::uintptr_t> private_heaps;
+
+    bool pins_file(const FileLedgerEntry& entry) const {
+        const auto handle = static_cast<std::uintptr_t>(entry.handle);
+        return std::ranges::any_of(file_positions, [&](const SavedFilePos& file) {
+            return file.generation == entry.generation && reinterpret_cast<std::uintptr_t>(file.handle) == handle;
+        });
+    }
 };
 
 bool starts_with_icase(const std::wstring& s, const std::wstring& prefix) {
@@ -219,7 +229,7 @@ std::vector<DibSnapshot> capture_dibs(const SavestateSharedState* shared, bool i
     for (const auto& entry : shared->dib_entries) {
         const auto hbitmap = static_cast<std::uint64_t>(
             _InterlockedCompareExchange64(const_cast<volatile LONG64*>(&entry.hbitmap), 0, 0));
-        if (!hbitmap) continue;
+        if (hbitmap <= 1) continue;
         const LONG del = InterlockedCompareExchange(const_cast<volatile LONG*>(&entry.delete_state), 0, 0);
         if (del == dib_delete_live || (include_deferred && del == dib_delete_deferred))
             dibs.push_back({hbitmap, entry.bits, entry.size, entry.kind});
@@ -243,6 +253,7 @@ bool all_saved_dibs_alive(const SavestateSharedState* shared, const std::vector<
 
 ErrorCode check_health_gate(const SavestateSharedState* shared) {
     const auto flags = shared_get_health_flags(shared);
+    if (flags & health_dib_changed) return ErrorCode::savestate_dib_changed;
     if (flags & health_alloc_track_overflow) return ErrorCode::savestate_failed;
     if ((flags & health_foreign_audio_loaded) ||
         ((flags & health_audioses_loaded) && !shared->dsoal_active)) return ErrorCode::savestate_foreign_audio;
@@ -326,14 +337,12 @@ struct SuspendedThreads {
                     return fail(error, "SuspendThread tid={}", tid);
                 }
                 static_cast<void>(thread.release());
+                CONTEXT ctx{};
+                ctx.ContextFlags = CONTEXT_CONTROL;
+                if (!GetThreadContext(th, &ctx)) return fail(GetLastError(), "GetThreadContext tid={}", tid);
                 added = true;
             }
             if (!added) break;
-        }
-        for (const auto& [tid, th] : handles) {
-            CONTEXT ctx{};
-            ctx.ContextFlags = CONTEXT_CONTROL;
-            if (!GetThreadContext(th, &ctx)) return fail(GetLastError(), "GetThreadContext tid={}", tid);
         }
         return !handles.empty() || fail(ERROR_NOT_FOUND, "suspend pid={}", pid);
     }
@@ -395,7 +404,9 @@ bool collect_os_memory(HANDLE proc, const SuspendedThreads& threads, bool wow, M
             if (!deallocation_stack && stack_base < 0x1000)
                 return fail(ERROR_INVALID_ADDRESS, "TEB64 native stack missing tid={}", tid);
             if (!exclude(deallocation_stack ? deallocation_stack : stack_base - 0x1000, fail)) return false;
-            teb += 0x2000;
+            std::int32_t offset{};
+            teb += read_remote(proc, teb + 0x180C, offset) && offset > 0 && offset < 0x10000
+                ? static_cast<std::uintptr_t>(offset) : 0x2000U;
             if (!exclude(teb)) continue;
         }
         memory.target_tebs.emplace(tid, teb);
@@ -438,7 +449,7 @@ bool collect_ownership(HANDLE proc, SuspendedThreads& suspended, const Savestate
     auto& owned = memory.owned_private_bases;
     for (const auto& entry : shared->alloc_entries) {
         const auto base = static_cast<std::uintptr_t>(entry.base);
-        if (base > 1) owned.insert(base);
+        if (base > 2 && !(base & 1)) owned.insert(base);
     }
     // Parked reservations belong exclusively to other slots.
     for (LONG i = 0; i < shared->pin_count; ++i) {
@@ -665,10 +676,22 @@ bool check_safepoint(HANDLE proc, const SavestateSharedState* shared,
     return true;
 }
 
+bool cancelled(HANDLE cancel) {
+    return cancel && WaitForSingleObject(cancel, 0) == WAIT_OBJECT_0;
+}
+
 bool suspend_at_safepoint(HANDLE proc, DWORD pid, const SavestateSharedState* shared,
                           std::uint64_t cs_list_rva, bool wow64, SuspendedThreads& suspended,
-                          std::vector<ModuleRange>& mods, ErrorCode& error, std::string& detail) {
+                          std::vector<ModuleRange>& mods, ErrorCode& error, std::string& detail, HANDLE cancel) {
+    const auto start = GetTickCount64();
+    const auto deadline = start + 450;
+    const auto in_time = [&] { return GetTickCount64() < deadline && !cancelled(cancel); };
     detail.clear();
+    error = ErrorCode::savestate_busy;
+    if (cancelled(cancel)) {
+        detail = "safepoint cancelled";
+        return false;
+    }
     mods = enum_modules(proc);
     if (mods.empty()) {
         error = ErrorCode::savestate_failed;
@@ -677,13 +700,14 @@ bool suspend_at_safepoint(HANDLE proc, DWORD pid, const SavestateSharedState* sh
     }
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     const auto q_thr = std::bit_cast<NtQueryInformationThreadFn>(GetProcAddress(ntdll, "NtQueryInformationThread"));
-    // Ignore stale table entries for threads which have already exited.
+    // Only wait for rollback threads still present in the process.
     const auto tids = enum_tids(pid);
-    const auto deadline = GetTickCount64() + 300;
-    while (GetTickCount64() < deadline && std::any_of(tids.begin(), tids.end(), [&](DWORD tid) {
-        return thread_domain_get(shared, tid) == ThreadDomain::rollback && !thread_domain_is_parked(shared, tid);
-    })) Sleep(2);
-    for (unsigned attempt = 0; attempt < 60; ++attempt) {
+    while (GetTickCount64() < start + 250 && !cancelled(cancel) &&
+           std::ranges::any_of(tids, [&](DWORD tid) {
+               return thread_domain_get(shared, tid) == ThreadDomain::rollback &&
+                      !thread_domain_is_parked(shared, tid);
+           })) Sleep(2);
+    for (unsigned attempt = 0; attempt < 8 && in_time(); ++attempt) {
         std::string suspend_error;
         if (!suspended.suspend(pid, {&suspend_error})) {
             error = ErrorCode::savestate_failed;
@@ -691,16 +715,18 @@ bool suspend_at_safepoint(HANDLE proc, DWORD pid, const SavestateSharedState* sh
             return false;
         }
         std::string reason;
-        if (check_safepoint(proc, shared, suspended, mods, q_thr, wow64, cs_list_rva, reason)) {
+        if (in_time() && check_safepoint(proc, shared, suspended, mods, q_thr, wow64, cs_list_rva, reason) &&
+            in_time()) {
             error = ErrorCode::ok;
             detail.clear();
             return true;
         }
         detail = std::move(reason);
         suspended.resume();
-        Sleep(4);
+        if (attempt + 1 < 8 && in_time()) Sleep(4);
     }
-    error = ErrorCode::savestate_busy;
+    if (cancelled(cancel)) detail = "safepoint cancelled";
+    else if (detail.empty()) detail = "safepoint timeout";
     log_line("savestate", std::format("safepoint busy pid={} reason={}", pid, detail));
     return false;
 }
@@ -718,7 +744,8 @@ UniqueHandle duplicate_disk_handle(HANDLE proc, HANDLE handle) {
     return dup;
 }
 
-void capture_file_positions(HANDLE proc, HMODULE ntdll, Snapshot& snap) {
+bool capture_file_positions(HANDLE proc, HMODULE ntdll, SavestateSharedState* shared, Snapshot& snap,
+                            LoadError fail) {
     struct Header {
         ULONG_PTR number_of_handles, reserved;
     };
@@ -731,6 +758,7 @@ void capture_file_positions(HANDLE proc, HMODULE ntdll, Snapshot& snap) {
         GetProcAddress(ntdll, "NtQueryInformationProcess"));
     const auto query_file = std::bit_cast<NtQueryInformationFileFn>(
         GetProcAddress(ntdll, "NtQueryInformationFile"));
+    if (!query_process || !query_file) return fail(ERROR_PROC_NOT_FOUND, "file query APIs unavailable");
     std::vector<std::uint8_t> buffer(4096);
     for (int attempt = 0; attempt < 8; ++attempt) {
         ULONG needed{};
@@ -740,51 +768,77 @@ void capture_file_positions(HANDLE proc, HMODULE ntdll, Snapshot& snap) {
             buffer.resize(needed > buffer.size() ? static_cast<std::size_t>(needed) + 4096 : buffer.size() * 2);
             continue;
         }
-        if (status != 0 || buffer.size() < sizeof(Header)) return;
+        if (status != 0) return fail(ERROR_INVALID_DATA, "NtQueryInformationProcess(51) status={:#x}",
+                                     static_cast<ULONG>(status));
         const auto* header = reinterpret_cast<const Header*>(buffer.data());
         const auto* entries = reinterpret_cast<const Entry*>(header + 1);
         const auto max_entries = (buffer.size() - sizeof(Header)) / sizeof(Entry);
-        const auto count = std::min<std::size_t>(header->number_of_handles, max_entries);
-        for (std::size_t i = 0; i < count; ++i) {
+        if (header->number_of_handles > max_entries) return fail(ERROR_MORE_DATA, "truncated handle table");
+        for (std::size_t i = 0; i < header->number_of_handles; ++i) {
             const auto& entry = entries[i];
             if (!(entry.granted_access & FILE_READ_DATA) ||
                 (entry.granted_access & (FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE))) continue;
+            auto* tracked = file_ledger_find(shared, reinterpret_cast<std::uintptr_t>(entry.handle_value));
+            if (tracked && tracked->state != file_state_live) continue;
             auto dup = duplicate_disk_handle(proc, entry.handle_value);
-            if (!dup.valid()) continue;
+            if (!dup.valid()) {
+                if (tracked) return fail(GetLastError(), "tracked file unavailable handle={}", entry.handle_value);
+                continue;
+            }
             IO_STATUS_BLOCK iosb{};
             ULONG mode{};
-            if (query_file(dup.get(), &iosb, &mode, sizeof(mode), static_cast<FILE_INFORMATION_CLASS>(16)) != 0 ||
-                !(mode & (0x10U | 0x20U))) continue;
+            if (!tracked &&
+                (query_file(dup.get(), &iosb, &mode, sizeof(mode), static_cast<FILE_INFORMATION_CLASS>(16)) != 0 ||
+                 !(mode & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)))) continue;
             BY_HANDLE_FILE_INFORMATION info{};
             LARGE_INTEGER pos{};
             if (GetFileInformationByHandle(dup.get(), &info) && !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
                 SetFilePointerEx(dup.get(), LARGE_INTEGER{}, &pos, FILE_CURRENT)) {
-                snap.file_positions.push_back({entry.handle_value, info.dwVolumeSerialNumber,
-                                               info.nFileIndexHigh, info.nFileIndexLow, pos});
+                Snapshot::SavedFilePos saved{entry.handle_value, info.dwVolumeSerialNumber,
+                                             info.nFileIndexHigh, info.nFileIndexLow, pos};
+                if (tracked) {
+                    saved.dup_handle = std::move(dup);
+                    saved.generation = tracked->generation;
+                }
+                snap.file_positions.push_back(std::move(saved));
+            } else if (tracked) {
+                return fail(GetLastError(), "tracked file position unavailable handle={}", entry.handle_value);
             }
         }
-        return;
+        return true;
     }
+    return fail(ERROR_MORE_DATA, "NtQueryInformationProcess(51) exceeded retries");
 }
 
-void restore_file_positions(HANDLE proc, const Snapshot& snap) {
+using CompareHandles = BOOL (WINAPI*)(HANDLE, HANDLE);
+const auto compare_handles = std::bit_cast<CompareHandles>(
+    GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "CompareObjectHandles"));
+
+struct PreparedFile {
+    UniqueHandle handle;
+    LARGE_INTEGER pos;
+};
+
+bool prepare_files(HANDLE proc, const Snapshot& snap, std::vector<PreparedFile>& prepared, LoadError fail) {
+    prepared.reserve(snap.file_positions.size());
     for (const auto& f : snap.file_positions) {
-        auto dup = duplicate_disk_handle(proc, f.handle);
-        BY_HANDLE_FILE_INFORMATION info{};
-        LARGE_INTEGER cur{};
-        if (!dup.valid() || !GetFileInformationByHandle(dup.get(), &info)) {
-            log_line("savestate", std::format("file handle missing or unavailable handle={} index={:x}:{:x} err={}",
-                                             f.handle, f.file_index_high, f.file_index_low, GetLastError()));
-        } else if (info.dwVolumeSerialNumber != f.volume_serial ||
-                   info.nFileIndexHigh != f.file_index_high || info.nFileIndexLow != f.file_index_low) {
-            log_line("savestate", std::format("file handle reused handle={} saved_index={:x}:{:x}",
-                                             f.handle, f.file_index_high, f.file_index_low));
-        } else if (!SetFilePointerEx(dup.get(), LARGE_INTEGER{}, &cur, FILE_CURRENT) ||
-                   (cur.QuadPart != f.pos.QuadPart && !SetFilePointerEx(dup.get(), f.pos, nullptr, FILE_BEGIN))) {
-            log_line("savestate", std::format("SetFilePointerEx failed handle={} pos={} err={}",
-                                             f.handle, f.pos.QuadPart, GetLastError()));
+        auto live = duplicate_disk_handle(proc, f.handle);
+        if (!live.valid()) return fail(GetLastError(), "file unavailable handle={}", f.handle);
+        if (f.dup_handle.valid()) {
+            if (!compare_handles || !compare_handles(f.dup_handle.get(), live.get()))
+                return fail(ERROR_INVALID_HANDLE, "file object changed handle={}", f.handle);
+        } else {
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (!GetFileInformationByHandle(live.get(), &info) || info.dwVolumeSerialNumber != f.volume_serial ||
+                info.nFileIndexHigh != f.file_index_high || info.nFileIndexLow != f.file_index_low)
+                return fail(ERROR_INVALID_HANDLE, "file identity changed handle={}", f.handle);
         }
+        LARGE_INTEGER cur{};
+        if (!SetFilePointerEx(live.get(), LARGE_INTEGER{}, &cur, FILE_CURRENT))
+            return fail(GetLastError(), "file position unavailable handle={}", f.handle);
+        prepared.push_back({std::move(live), f.pos});
     }
+    return true;
 }
 
 bool take_snapshot(HANDLE proc, SavestateSharedState* shared,
@@ -795,7 +849,11 @@ bool take_snapshot(HANDLE proc, SavestateSharedState* shared,
     const auto& owned_private_bases = memory.owned_private_bases;
     snap.dibs = capture_dibs(shared);
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    capture_file_positions(proc, ntdll, snap);
+    if (!capture_file_positions(proc, ntdll, shared, snap, fail)) return false;
+    for (auto& heap : shared->rb_private_heaps) {
+        const auto handle = _InterlockedCompareExchange64(&heap, 0, 0);
+        if (handle) snap.private_heaps.push_back(static_cast<std::uintptr_t>(handle));
+    }
     auto q_thr = std::bit_cast<NtQueryInformationThreadFn>(GetProcAddress(ntdll, "NtQueryInformationThread"));
 
     for (const auto& [tid, th] : suspended.handles) {
@@ -818,7 +876,8 @@ bool take_snapshot(HANDLE proc, SavestateSharedState* shared,
             !read_remote(proc, teb + (st.is_wow64 ? 0xbf4 : 0x1250), st.last_status))
             return fail(GetLastError(), "read rollback TEB tid={} va={:#x}", tid, teb);
         if (st.is_wow64) {
-            st.wow_ctx.ContextFlags = WOW64_CONTEXT_FULL | WOW64_CONTEXT_EXTENDED_REGISTERS;
+            st.wow_ctx.ContextFlags = WOW64_CONTEXT_FULL | WOW64_CONTEXT_FLOATING_POINT |
+                                      WOW64_CONTEXT_EXTENDED_REGISTERS;
             if (!Wow64GetThreadContext(th, &st.wow_ctx))
                 return fail(GetLastError(), "Wow64GetThreadContext rollback tid={}", tid);
         } else {
@@ -945,7 +1004,7 @@ bool capture_cs_list(HANDLE proc, const Snapshot& snap, const std::vector<Module
                 // A new ProcessHeap CS survives the load, including its debug node.
                 const auto* module = find_module(mods, addr);
                 const bool in_ntdll = module && module->filename == L"ntdll.dll";
-                detach = !in_ntdll && (!cs || replaced(cs));
+                detach = (!cs && !in_ntdll) || (cs && replaced(cs));
             }
         }
         if (!detach) kept.push_back({addr, links[0], links[1]});
@@ -1027,17 +1086,26 @@ struct UndoEntry {
     DWORD old_protect{};
 };
 
-void undo_preflight(HANDLE proc, const std::vector<UndoEntry>& undo) {
+bool undo_preflight(HANDLE proc, const std::vector<UndoEntry>& undo) {
+    bool ok = true;
     for (auto it = undo.rbegin(); it != undo.rend(); ++it) {
+        auto* address = reinterpret_cast<void*>(it->base);
         if (it->kind == UndoEntry::Kind::protect) {
             DWORD ignored{};
-            VirtualProtectEx(proc, reinterpret_cast<void*>(it->base), it->size, it->old_protect, &ignored);
+            if (!VirtualProtectEx(proc, address, it->size, it->old_protect, &ignored)) ok = false;
         } else if (it->kind == UndoEntry::Kind::decommit) {
-            VirtualFreeEx(proc, reinterpret_cast<void*>(it->base), it->size, MEM_DECOMMIT);
-        } else {
-            VirtualFreeEx(proc, reinterpret_cast<void*>(it->base), 0, MEM_RELEASE);
+            if (!VirtualFreeEx(proc, address, it->size, MEM_DECOMMIT)) ok = false;
+        } else if (!VirtualFreeEx(proc, address, 0, MEM_RELEASE)) {
+            ok = false;
         }
     }
+    return ok;
+}
+
+void forget_released_allocation(SavestateSharedState* shared, std::uintptr_t base) {
+    alloc_track_erase(shared, base);
+    for (LONG i = 0; i < shared->rb_segment_count; ++i)
+        _InterlockedCompareExchange64(&shared->rb_segments[i].base, 0, static_cast<LONG64>(base));
 }
 
 using AllocEntries = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
@@ -1046,7 +1114,7 @@ void compact_alloc_entries(SavestateSharedState* shared, AllocEntries entries = 
     for (const auto& entry : shared->alloc_entries) {
         const auto base = static_cast<std::uint64_t>(
             _InterlockedCompareExchange64(const_cast<volatile LONG64*>(&entry.base), 0, 0));
-        if (base > 1) entries.emplace_back(base, entry.size);
+        if (base > 2 && !(base & 1)) entries.emplace_back(base, entry.size);
     }
     std::memset(shared->alloc_entries, 0, sizeof(shared->alloc_entries));
     InterlockedExchange(&shared->alloc_live_count, 0);
@@ -1064,7 +1132,7 @@ void compact_thread_domains(SavestateSharedState* shared, const SuspendedThreads
     for (const auto& entry : shared->thread_domains) {
         const auto tid = static_cast<DWORD>(InterlockedCompareExchange(
             const_cast<volatile LONG*>(&entry.tid), 0, 0));
-        if (!tid || !suspended.handles.contains(tid)) continue;
+        if (!tid || tid == static_cast<DWORD>(thread_domain_tombstone) || !suspended.handles.contains(tid)) continue;
         const auto domain = static_cast<ThreadDomain>(InterlockedCompareExchange(
             const_cast<volatile LONG*>(&entry.domain), 0, 0));
         if (domain != ThreadDomain::unknown)
@@ -1078,10 +1146,7 @@ void compact_thread_domains(SavestateSharedState* shared, const SuspendedThreads
 }
 
 bool same_thread(const SavedThread& saved, HANDLE live, NtQueryInformationThreadFn query) {
-    using CompareHandles = BOOL (WINAPI*)(HANDLE, HANDLE);
-    static const auto compare = std::bit_cast<CompareHandles>(
-        GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "CompareObjectHandles"));
-    if (compare) return compare(saved.handle.get(), live) != FALSE;
+    if (compare_handles) return compare_handles(saved.handle.get(), live) != FALSE;
     FILETIME created{}, original{}, exited{}, kernel{}, user{};
     std::uintptr_t start{};
     return GetThreadTimes(saved.handle.get(), &original, &exited, &kernel, &user) &&
@@ -1126,9 +1191,13 @@ bool load_snapshot(HANDLE proc, DWORD pid, std::size_t slot, const Snapshot& sna
             })) return fail(ERROR_INVALID_DATA, "new rollback thread tid={}", tid);
     }
 
+    std::vector<PreparedFile> prepared_files;
+    if (!prepare_files(proc, snap, prepared_files, fail)) return false;
+
     const auto memory_map = capture_memory_map(proc);
     if (memory_map.empty()) return fail(GetLastError(), "VirtualQueryEx memory map pid={}", pid);
     const auto skip_region = [&](const SavedRegion& reg) {
+        if (reg.type == MEM_PRIVATE) return false;
         if (memory.os_bases.contains(reg.alloc_base) || is_kernel_shared_va(reg.base)) return true;
         if (reg.type == MEM_IMAGE) {
             const auto* module = find_module(mods, reg.base);
@@ -1159,8 +1228,10 @@ bool load_snapshot(HANDLE proc, DWORD pid, std::size_t slot, const Snapshot& sna
             const auto live_alloc_base = reinterpret_cast<std::uintptr_t>(mbi->AllocationBase);
             bool acceptable{};
             if (reg.type == MEM_PRIVATE) {
-                acceptable = mbi->State == MEM_FREE ||
-                    (mbi->Type == MEM_PRIVATE && live_alloc_base == reg.alloc_base);
+                acceptable = !memory.os_bases.contains(reg.alloc_base) &&
+                    (mbi->State == MEM_FREE ||
+                     (mbi->Type == MEM_PRIVATE && live_alloc_base == reg.alloc_base &&
+                      (memory.owned_private_bases.contains(reg.alloc_base) || pin_table_find(shared, reg.alloc_base))));
             } else if (reg.type == MEM_IMAGE) {
                 const auto* module = find_module(mods, address);
                 acceptable = mbi->Type == MEM_IMAGE && live_alloc_base == reg.alloc_base &&
@@ -1182,6 +1253,9 @@ bool load_snapshot(HANDLE proc, DWORD pid, std::size_t slot, const Snapshot& sna
         InterlockedCompareExchange(&shared->live_heap_count, 0, 0), 0,
         static_cast<LONG>(std::size(shared->live_heaps)));
     const std::set<std::uintptr_t> live_heaps(shared->live_heaps, shared->live_heaps + live_heap_count);
+    for (const auto heap : snap.private_heaps) {
+        if (!live_heaps.contains(heap)) return fail(ERROR_INVALID_HANDLE, "private heap destroyed heap={:#x}", heap);
+    }
     std::map<std::uintptr_t, PinEntry*> reclamation;
     for (const auto base : memory.owned_private_bases) {
         if (snap.priv_alloc_spans.contains(base) || memory.rollback_stacks.contains(base) ||
@@ -1228,19 +1302,16 @@ bool load_snapshot(HANDLE proc, DWORD pid, std::size_t slot, const Snapshot& sna
     struct PreflightGuard {
         HANDLE process;
         const std::vector<UndoEntry>& changes;
-        const bool& committed;
-        ~PreflightGuard() { if (!committed) undo_preflight(process, changes); }
-    } guard{proc, undo, commit_started};
-    std::set<std::uintptr_t> reserved_allocations;
-    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> reserved_ranges;
-    SYSTEM_INFO system_info{};
-    GetSystemInfo(&system_info);
-    const auto allocation_mask = static_cast<std::uintptr_t>(system_info.dwAllocationGranularity - 1);
-    const auto range_reserved = [&](std::uintptr_t base, std::uintptr_t end) {
-        return std::any_of(reserved_ranges.begin(), reserved_ranges.end(), [&](const auto& range) {
-            return base >= range.first && end <= range.second;
-        });
-    };
+        bool& committed;
+        ErrorCode& error_code;
+        ~PreflightGuard() {
+            if (!committed && !undo_preflight(process, changes)) {
+                committed = true;
+                error_code = ErrorCode::savestate_commit_failed;
+            }
+        }
+    } guard{proc, undo, commit_started, error};
+    std::map<std::uintptr_t, std::size_t> reserved_allocations;
     const auto fail_preflight = [&](DWORD win_error, std::string message) {
         if (first_error.empty()) first_error = std::format("{} err={}", message, win_error);
         error = ErrorCode::savestate_va_conflict;
@@ -1256,32 +1327,17 @@ bool load_snapshot(HANDLE proc, DWORD pid, std::size_t slot, const Snapshot& sna
             const auto live_end = reinterpret_cast<std::uintptr_t>(mbi->BaseAddress) + mbi->RegionSize;
             const auto next = std::min(end, live_end);
             const auto size = next - address;
-            if (mbi->State == MEM_FREE) {
+            if (mbi->State == MEM_FREE && !reserved_allocations.contains(reg.alloc_base)) {
                 const auto span = snap.priv_alloc_spans.find(reg.alloc_base);
-                if (span != snap.priv_alloc_spans.end() &&
-                    !reserved_allocations.contains(reg.alloc_base) &&
-                    span_is_free(memory_map, reg.alloc_base, span->second)) {
-                    if (!VirtualAllocEx(proc, reinterpret_cast<void*>(reg.alloc_base), span->second,
-                                        MEM_RESERVE, PAGE_NOACCESS))
-                        return fail_preflight(GetLastError(), std::format(
-                            "VirtualAllocEx reserve va={:#x} bytes={}", reg.alloc_base, span->second));
-                    undo.push_back({UndoEntry::Kind::release, reg.alloc_base, span->second, 0});
-                    reserved_allocations.insert(reg.alloc_base);
-                    reserved_ranges.emplace_back(reg.alloc_base, reg.alloc_base + span->second);
-                } else if (!range_reserved(address, next)) {
-                    const auto reserve_base = address & ~allocation_mask;
-                    const auto reserve_end = (next + allocation_mask) & ~allocation_mask;
-                    const auto reserve_size = reserve_end - reserve_base;
-                    if (!span_is_free(memory_map, reserve_base, reserve_size))
-                        return fail_preflight(ERROR_INVALID_ADDRESS, std::format(
-                            "cannot reserve free sub-range va={:#x} bytes={}", reserve_base, reserve_size));
-                    if (!VirtualAllocEx(proc, reinterpret_cast<void*>(reserve_base), reserve_size,
-                                        MEM_RESERVE, PAGE_NOACCESS))
-                        return fail_preflight(GetLastError(), std::format(
-                            "VirtualAllocEx reserve va={:#x} bytes={}", reserve_base, reserve_size));
-                    undo.push_back({UndoEntry::Kind::release, reserve_base, reserve_size, 0});
-                    reserved_ranges.emplace_back(reserve_base, reserve_end);
-                }
+                if (span == snap.priv_alloc_spans.end() || !span_is_free(memory_map, reg.alloc_base, span->second))
+                    return fail_preflight(ERROR_INVALID_ADDRESS, std::format(
+                        "cannot reserve full allocation va={:#x}", reg.alloc_base));
+                if (!VirtualAllocEx(proc, reinterpret_cast<void*>(reg.alloc_base), span->second,
+                                    MEM_RESERVE, PAGE_NOACCESS))
+                    return fail_preflight(GetLastError(), std::format(
+                        "VirtualAllocEx reserve va={:#x} bytes={}", reg.alloc_base, span->second));
+                undo.push_back({UndoEntry::Kind::release, reg.alloc_base, span->second, 0});
+                reserved_allocations.emplace(reg.alloc_base, span->second);
             }
             if (mbi->State != MEM_COMMIT) {
                 if (!VirtualAllocEx(proc, reinterpret_cast<void*>(address), size, MEM_COMMIT, PAGE_READWRITE))
@@ -1318,7 +1374,8 @@ bool load_snapshot(HANDLE proc, DWORD pid, std::size_t slot, const Snapshot& sna
     auto current = std::move(ro_check);
     current.resize(max_range);
     AllocEntries alloc_entries;
-    alloc_entries.reserve(alloc_track_capacity);
+    alloc_entries.reserve(alloc_track_capacity + reserved_allocations.size());
+    for (const auto& [base, span] : reserved_allocations) alloc_entries.emplace_back(base, span);
     std::vector<DomainRecord> domains;
     domains.reserve(suspended.handles.size());
     const auto width = snap.target_is_wow64 ? sizeof(std::uint32_t) : sizeof(std::uint64_t);
@@ -1380,7 +1437,10 @@ bool load_snapshot(HANDLE proc, DWORD pid, std::size_t slot, const Snapshot& sna
                           : SetThreadContext(thread, &st.ctx64)))
             fail(GetLastError(), "{} tid={}", st.is_wow64 ? "Wow64SetThreadContext" : "SetThreadContext", st.tid);
     }
-    restore_file_positions(proc, snap);
+    for (const auto& file : prepared_files) {
+        if (!SetFilePointerEx(file.handle.get(), file.pos, nullptr, FILE_BEGIN))
+            fail(GetLastError(), "SetFilePointerEx handle={} pos={}", file.handle.get(), file.pos.QuadPart);
+    }
 
     for (const auto& [base, pin] : reclamation) {
         if (pin) {
@@ -1390,19 +1450,24 @@ bool load_snapshot(HANDLE proc, DWORD pid, std::size_t slot, const Snapshot& sna
         } else if (!VirtualFreeEx(proc, reinterpret_cast<void*>(base), 0, MEM_RELEASE)) {
             fail(GetLastError(), "VirtualFreeEx release orphan va={:#x}", base);
         } else {
-            alloc_track_erase(shared, base);
+            forget_released_allocation(shared, base);
         }
     }
     for (const auto& [base, _] : snap.priv_alloc_spans) {
         if (auto* pin = pin_table_find(shared, base)) InterlockedExchange(&pin->state, pin_state_live);
     }
-    // Restore DIB delete_state to match the loaded snapshot: saved handles become live again,
-    // post-save handles are deferred if pinned by another slot or reclaimed if unreferenced.
+    // Revive saved handles and keep post-save handles only while another slot needs them.
     const auto loaded_slot_bit = static_cast<LONG>(1U << slot);
+    for (auto& entry : shared->file_entries) {
+        if (entry.state < file_state_live) continue;
+        const LONG other_pins = entry.slot_mask & ~loaded_slot_bit;
+        InterlockedExchange(&entry.state, snap.pins_file(entry) ? file_state_live :
+                            (other_pins ? file_state_deferred : file_state_reclaim));
+    }
     for (auto& entry : shared->dib_entries) {
         const auto hbitmap = static_cast<std::uint64_t>(
             _InterlockedCompareExchange64(&entry.hbitmap, 0, 0));
-        if (!hbitmap) continue;
+        if (hbitmap <= 1) continue;
         const bool in_loaded = std::any_of(snap.dibs.begin(), snap.dibs.end(), [&](const DibSnapshot& d) {
             return d.hbitmap == hbitmap && d.kind == entry.kind;
         });
@@ -1435,6 +1500,7 @@ struct SnapshotEngine::Session {
     std::array<std::unique_ptr<Snapshot>, slot_count> slots{};
     std::unique_ptr<SuspendedThreads> held_suspended;
     bool commit_failed{};
+    LONG last_barrier_gen_{};
 
     ~Session() {
         if (commit_failed && held_suspended) held_suspended->abandon();
@@ -1475,7 +1541,7 @@ struct SnapshotEngine::Session {
             if (found == pins.end()) {
                 if (InterlockedCompareExchange(&shared->pin_entries[i].state, 0, 0) == pin_state_parked) {
                     if (VirtualFreeEx(process.get(), reinterpret_cast<void*>(base), 0, MEM_RELEASE)) {
-                        alloc_track_erase(shared, base);
+                        forget_released_allocation(shared, base);
                     } else {
                         log_line("savestate", std::format("parked pin release failed va={:#x} err={}",
                                                            base, GetLastError()));
@@ -1500,10 +1566,21 @@ struct SnapshotEngine::Session {
         }
         InterlockedExchange(&shared->pin_count, output);
 
-        // Publish GDI DIB/DC pin masks across all occupied slots; mark unreferenced deferred handles for reclaim.
+        for (auto& entry : shared->file_entries) {
+            if (entry.state < file_state_live) continue;
+            LONG mask = 0;
+            for (std::size_t i = 0; i < slots.size(); ++i) {
+                const auto* snapshot = i == index ? replacement : slots[i].get();
+                if (snapshot && snapshot->pins_file(entry)) mask |= static_cast<LONG>(1U << i);
+            }
+            InterlockedExchange(&entry.slot_mask, mask);
+            if (!mask) InterlockedCompareExchange(&entry.state, file_state_reclaim, file_state_deferred);
+        }
+
+        // Publish GDI DIB/DC pin masks across all occupied slots.
         for (auto& entry : shared->dib_entries) {
             const auto hbitmap = static_cast<std::uint64_t>(_InterlockedCompareExchange64(&entry.hbitmap, 0, 0));
-            if (!hbitmap) continue;
+            if (hbitmap <= 1) continue;
             LONG mask = 0;
             for (std::size_t i = 0; i < slots.size(); ++i) {
                 const auto* snapshot = i == index ? replacement : slots[i].get();
@@ -1526,8 +1603,8 @@ SnapshotEngine::SnapshotEngine() = default;
 SnapshotEngine::~SnapshotEngine() = default;
 
 bool SnapshotEngine::attach_session(std::uint32_t pid, std::uint32_t main_tid) {
-    if (session_ && session_->commit_failed) return false;
     clear();
+    if (session_) return false;
     auto session = std::make_unique<Session>();
     session->pid = pid;
     session->process.reset(OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION |
@@ -1560,48 +1637,88 @@ bool SnapshotEngine::attach_session(std::uint32_t pid, std::uint32_t main_tid) {
     return true;
 }
 
+bool SnapshotEngine::target_exited() const {
+    return session_ && WaitForSingleObject(session_->process.get(), 0) == WAIT_OBJECT_0;
+}
+
 void SnapshotEngine::clear() {
-    if (session_ && session_->commit_failed) return;
+    if (has_commit_failure()) {
+        if (!target_exited()) return;
+        if (session_->held_suspended) session_->held_suspended->abandon();
+        session_->commit_failed = false;
+    }
     session_.reset();
 }
 
-bool SnapshotEngine::park_barrier(std::string& detail, std::uint32_t timeout_ms) {
+bool SnapshotEngine::park_barrier(std::string& detail, std::uint32_t timeout_ms, HANDLE cancel) {
     if (!session_) {
         detail = "park_barrier missing session";
         return false;
     }
-    InterlockedExchange(&session_->shared->park_result, 0);
-    InterlockedExchange(&session_->shared->park_threads, 0);
-    ResetEvent(session_->ev_park_wake.get());
-    ResetEvent(session_->parked.get());
-    SetEvent(session_->request.get());
-    HANDLE events[]{session_->parked.get(), session_->process.get()};
-    const DWORD wait = WaitForMultipleObjects(2, events, FALSE, timeout_ms);
-    if (wait == WAIT_OBJECT_0) {
-        const LONG result = InterlockedCompareExchange(&session_->shared->park_result, 0, 0);
-        if (!result) return true;
-        release_barrier();
-        detail = std::format("park_barrier {} result={}", result == 1 ? "drain_failed" : "gate_timeout", result);
+    auto* shared = session_->shared;
+    const auto previous_deadline = GetTickCount64() + 400;
+    while (InterlockedCompareExchange(&shared->barrier_ack_gen, 0, 0) !=
+           InterlockedCompareExchange(&shared->barrier_done_gen, 0, 0)) {
+        if (target_exited() || cancelled(cancel)) {
+            detail = "park_barrier interrupted";
+            return false;
+        }
+        if (GetTickCount64() >= previous_deadline) {
+            detail = "park_barrier release timeout";
+            return false;
+        }
+        Sleep(1);
+    }
+    if (cancelled(cancel) || target_exited()) {
+        detail = "park_barrier interrupted";
         return false;
     }
-    const DWORD error = wait == WAIT_FAILED ? GetLastError() : 0;
-    release_barrier();
-    const auto reason = wait == WAIT_TIMEOUT ? "timeout" : wait == WAIT_OBJECT_0 + 1 ? "target_exited" : "error";
-    detail = std::format("park_barrier wait={} result={:#x} err={}", reason, wait, error);
-    log_line("savestate", std::format("pid={} {}", session_->pid, detail));
-    return false;
+    InterlockedExchange(&shared->park_result, 0);
+    InterlockedExchange(&shared->park_threads, 0);
+    ResetEvent(session_->ev_park_wake.get());
+    ResetEvent(session_->parked.get());
+    const LONG req_gen = InterlockedIncrement(&shared->barrier_req_gen);
+    session_->last_barrier_gen_ = req_gen;
+    const auto deadline = GetTickCount64() + timeout_ms;
+    SetEvent(session_->request.get());
+    HANDLE events[]{session_->parked.get(), session_->process.get(), cancel};
+    for (;;) {
+        const auto now = GetTickCount64();
+        const DWORD wait = now >= deadline ? WAIT_TIMEOUT :
+            WaitForMultipleObjects(cancel ? 3U : 2U, events, FALSE, static_cast<DWORD>(deadline - now));
+        if (wait == WAIT_OBJECT_0) {
+            if (InterlockedCompareExchange(&shared->barrier_ack_gen, 0, 0) != req_gen) continue;
+            const LONG result = InterlockedCompareExchange(&shared->park_result, 0, 0);
+            if (!result) return true;
+            release_barrier();
+            detail = std::format("park_barrier {} result={}", result == 1 ? "drain_failed" : "gate_timeout", result);
+            return false;
+        }
+        const DWORD error = wait == WAIT_FAILED ? GetLastError() : 0;
+        release_barrier();
+        const auto reason = wait == WAIT_TIMEOUT ? "timeout" : wait == WAIT_OBJECT_0 + 1 ? "target_exited" :
+                            wait == WAIT_OBJECT_0 + 2 ? "cancelled" : "error";
+        detail = std::format("park_barrier wait={} result={:#x} err={}", reason, wait, error);
+        log_line("savestate", std::format("pid={} {}", session_->pid, detail));
+        return false;
+    }
 }
 
 void SnapshotEngine::release_barrier() {
     if (!session_) return;
+    auto* shared = session_->shared;
     ResetEvent(session_->request.get());
     ResetEvent(session_->ev_park_wake.get());
-    InterlockedExchange(&session_->shared->park_threads, 0);
+    InterlockedExchange(&shared->park_threads, 0);
+    const auto deadline = GetTickCount64() + 200;
+    while (InterlockedCompareExchange(&shared->barrier_ack_gen, 0, 0) == session_->last_barrier_gen_ &&
+           InterlockedCompareExchange(&shared->barrier_done_gen, 0, 0) != session_->last_barrier_gen_ &&
+           GetTickCount64() < deadline && !target_exited()) Sleep(1);
 }
 
 SnapshotEngine::OperationResult SnapshotEngine::save(std::size_t slot, std::int64_t virtual_qpc,
                                                       std::int64_t audio_virtual_qpc,
-                                                      std::uint64_t cs_list_rva) {
+                                                      std::uint64_t cs_list_rva, HANDLE cancel) {
     const auto failure = [&](std::string_view stage, ErrorCode code, std::string message) -> OperationResult {
         log_line("savestate", std::format("save failed pid={} slot={} stage={} error={} detail={}",
                  session_ ? session_->pid : 0, slot + 1, stage, to_string(code), message));
@@ -1623,7 +1740,7 @@ SnapshotEngine::OperationResult SnapshotEngine::save(std::size_t slot, std::int6
     ErrorCode error{};
     std::string detail;
     if (!suspend_at_safepoint(session_->process.get(), session_->pid, session_->shared,
-                              cs_list_rva, snapshot->target_is_wow64, suspended, mods, error, detail))
+                              cs_list_rva, snapshot->target_is_wow64, suspended, mods, error, detail, cancel))
         return failure("suspend", error, std::move(detail));
     error = check_health_gate(session_->shared);
     if (error != ErrorCode::ok)
@@ -1653,7 +1770,7 @@ SnapshotEngine::OperationResult SnapshotEngine::save(std::size_t slot, std::int6
     return {true, ErrorCode::ok, virtual_qpc, info.size_mb, info.last_ms, info.saved_at};
 }
 
-SnapshotEngine::OperationResult SnapshotEngine::load(std::size_t slot) {
+SnapshotEngine::OperationResult SnapshotEngine::load(std::size_t slot, HANDLE cancel) {
     if (!session_ || slot >= slot_count || !session_->slots[slot]) return {.error = ErrorCode::savestate_failed};
     auto& snapshot = *session_->slots[slot];
     const auto start = std::chrono::steady_clock::now();
@@ -1687,7 +1804,7 @@ SnapshotEngine::OperationResult SnapshotEngine::load(std::size_t slot) {
         suspended = local_suspended.get();
         safe_to_load = suspend_at_safepoint(session_->process.get(), session_->pid, session_->shared,
                                             snapshot.cs_list_rva, snapshot.target_is_wow64, *suspended,
-                                            mods, error, first_error);
+                                            mods, error, first_error, cancel);
     }
     const auto hold_failed_commit = [&] {
         if (local_suspended) session_->held_suspended = std::move(local_suspended);
@@ -1724,16 +1841,23 @@ SnapshotEngine::OperationResult SnapshotEngine::load(std::size_t slot) {
     }
 }
 
-bool SnapshotEngine::clear_slot(std::size_t slot) {
+bool SnapshotEngine::clear_slot(std::size_t slot, HANDLE cancel) {
     if (!session_ || slot >= slot_count) return false;
     if (!session_->slots[slot]) return true;
     SuspendedThreads local_suspended;
-    auto* suspended = session_->commit_failed ? session_->held_suspended.get() : &local_suspended;
-    if (!suspended || (!session_->commit_failed && !local_suspended.suspend(session_->pid))) return false;
     std::string detail;
+    if (session_->commit_failed) {
+        if (!session_->held_suspended) return false;
+    } else {
+        std::vector<ModuleRange> mods;
+        ErrorCode error{};
+        const auto& snap = *session_->slots[slot];
+        if (!suspend_at_safepoint(session_->process.get(), session_->pid, session_->shared,
+                                  snap.cs_list_rva, snap.target_is_wow64, local_suspended, mods, error, detail,
+                                  cancel)) return false;
+    }
     if (!session_->publish_pin_entries(slot, nullptr, detail)) return false;
     session_->slots[slot].reset();
-    if (!session_->commit_failed) local_suspended.resume();
     return true;
 }
 
@@ -1754,13 +1878,24 @@ bool SnapshotEngine::has_commit_failure() const {
     return session_ && session_->commit_failed;
 }
 
+bool SnapshotEngine::enter_commit_failure(std::string& detail) {
+    if (!session_) return false;
+    session_->commit_failed = true;
+    if (target_exited()) return false;
+    session_->held_suspended = std::make_unique<SuspendedThreads>();
+    std::string reason;
+    if (session_->held_suspended->suspend(session_->pid, {&reason})) return true;
+    detail += " (re-suspend failed: " + reason + ")";
+    return false;
+}
+
 bool SnapshotEngine::terminate_target() {
-    if (!session_ || !TerminateProcess(session_->process.get(), ERROR_PROCESS_ABORTED)) return false;
-    if (session_->held_suspended) {
-        session_->held_suspended->abandon();
-        session_->held_suspended.reset();
-    }
+    if (!session_) return false;
+    if (!target_exited() && !TerminateProcess(session_->process.get(), ERROR_PROCESS_ABORTED)) return false;
+    WaitForSingleObject(session_->process.get(), 2000);
+    if (session_->held_suspended) session_->held_suspended->abandon();
     session_->commit_failed = false;
+    session_.reset();
     return true;
 }
 } // namespace timetransle::controller

@@ -54,6 +54,7 @@ public:
     RemoteBuffer& operator=(const RemoteBuffer&) = delete;
 
     [[nodiscard]] void* get() const noexcept { return address_; }
+    void release() noexcept { address_ = nullptr; }
 
 private:
     HANDLE process_{};
@@ -201,6 +202,7 @@ ErrorCode inject_hook_dll(
             return ErrorCode::dll_load_failed;
         }
         if (WaitForSingleObject(load_thread.get(), 10'000) != WAIT_OBJECT_0) {
+            remote_path.release();
             return ErrorCode::timeout;
         }
 
@@ -239,6 +241,7 @@ ErrorCode inject_hook_dll(
     }
 
     if (WaitForSingleObject(init_thread.get(), 10'000) != WAIT_OBJECT_0) {
+        remote_bootstrap.release();
         return ErrorCode::timeout;
     }
 

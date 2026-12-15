@@ -100,24 +100,34 @@ void terminate_suspended_process(const std::uint32_t pid, UniqueHandle& main_thr
     main_thread.reset();
 }
 
+void terminate_by_pid(std::uint32_t pid) {
+    UniqueHandle process(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid));
+    if (process.valid() && TerminateProcess(process.get(), ERROR_PROCESS_ABORTED))
+        WaitForSingleObject(process.get(), 2000);
+}
+
 struct RunCleanup {
-    AudioSink& audio_sink;
     LaunchContext& launch_context;
     std::uint32_t pid;
 
     ~RunCleanup() {
         terminate_suspended_process(pid, launch_context.main_thread);
-        audio_sink.stop();
     }
 };
 }
 
-HookClient::~HookClient() { stop(false); }
+HookClient::~HookClient() {
+    stop(false);
+    if (commit_failed_.load()) terminate_target();
+    audio_sink_.stop();
+}
 
 void HookClient::start(ProcessInfo target, std::filesystem::path directory, bool sleep_scaling,
                        bool enable_savestate, Listener listener, SavestateListener savestate_listener,
                        LaunchContext launch_context) {
     stop(true);
+    audio_sink_.stop();
+    terminate_requested_.store(false);
     cancel_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     stopping_ = false;
     {
@@ -128,12 +138,22 @@ void HookClient::start(ProcessInfo target, std::filesystem::path directory, bool
                            sleep_scaling, enable_savestate, listener = std::move(listener),
                            savestate_listener = std::move(savestate_listener),
                            launch_context = std::move(launch_context)]() mutable {
+        snapshot_engine_.clear();
+        commit_failed_.store(snapshot_engine_.has_commit_failure());
         const auto error = run(target, directory, sleep_scaling, enable_savestate,
                                std::move(launch_context), listener, savestate_listener);
+        const bool terminate = terminate_requested_.exchange(false);
+        if (terminate && !snapshot_engine_.terminate_target()) terminate_by_pid(target.pid);
+        if (terminate || snapshot_engine_.target_exited()) {
+            audio_sink_.stop();
+        } else {
+            // A detached software renderer still writes to its audio pipe.
+            audio_sink_.set_paused(false);
+        }
         snapshot_engine_.clear();
+        commit_failed_.store(snapshot_engine_.has_commit_failure());
         std::lock_guard lock(mutex_);
         connected_ = false;
-        target_pid_ = 0;
         if (!stopping_ && error != ErrorCode::ok) listener(StatusPacket{.error = error});
     });
 }
@@ -148,19 +168,13 @@ bool HookClient::enqueue(Work work) {
     if (!connected_ || stopping_) return false;
     const auto* command = std::get_if<CommandPacket>(&work);
     const auto* last = commands_.empty() ? nullptr : std::get_if<CommandPacket>(&commands_.back());
-    if (command && last && command->op == CommandOp::set_speed && last->op == command->op)
+    const auto* slot = std::get_if<SlotCommand>(&work);
+    const auto* last_slot = commands_.empty() ? nullptr : std::get_if<SlotCommand>(&commands_.back());
+    if ((command && last && command->op == CommandOp::set_speed && last->op == command->op) ||
+        (slot && last_slot && slot->op != SlotOp::clear && last_slot->op == slot->op))
         commands_.back() = work;
-    else if (const auto* slot = std::get_if<SlotCommand>(&work);
-             slot && (slot->op == SlotOp::save || slot->op == SlotOp::load)) {
-        const auto pending = std::find_if(commands_.rbegin(), commands_.rend(), [slot](const Work& queued) {
-            const auto* queued_slot = std::get_if<SlotCommand>(&queued);
-            return queued_slot && queued_slot->op == slot->op;
-        });
-        if (pending == commands_.rend()) commands_.push_back(work);
-        else *pending = work;
-    } else {
+    else
         commands_.push_back(work);
-    }
     changed_.notify_one();
     return true;
 }
@@ -170,12 +184,13 @@ void HookClient::terminate_target() {
     {
         std::lock_guard lock(mutex_);
         pid = target_pid_;
-    }
-    if (pid) {
-        UniqueHandle process(OpenProcess(PROCESS_TERMINATE, FALSE, pid));
-        if (process.valid()) TerminateProcess(process.get(), 1);
+        terminate_requested_.store(true);
     }
     stop(false);
+    if (terminate_requested_.exchange(false) && pid) {
+        terminate_by_pid(pid);
+        target_pid_ = 0;
+    }
 }
 
 void HookClient::stop(bool graceful) {
@@ -184,12 +199,13 @@ void HookClient::stop(bool graceful) {
         std::lock_guard lock(mutex_);
         stopping_ = true;
         commands_.clear();
-        if (graceful && connected_ && !snapshot_engine_.has_commit_failure())
+        if (graceful && connected_ && !commit_failed_.load())
             commands_.push_back(CommandPacket{.op = CommandOp::shutdown});
         else SetEvent(cancel_.get());
     }
     changed_.notify_one();
     worker_.join();
+    if (!commit_failed_.load()) target_pid_ = 0;
     cancel_.reset();
 }
 
@@ -197,7 +213,7 @@ ErrorCode HookClient::run(const ProcessInfo& target, const std::filesystem::path
                           bool sleep_scaling, bool enable_savestate, LaunchContext launch_context,
                           const Listener& listener,
                           const SavestateListener& savestate_listener) {
-    RunCleanup cleanup{audio_sink_, launch_context, target.pid};
+    RunCleanup cleanup{launch_context, target.pid};
     const auto safety = inspect_target_safety(target.pid, target.creation_time);
     if (safety != ErrorCode::ok) return safety;
     if (!launch_context.audio_pipe_name.empty() && !audio_sink_.start(launch_context.audio_pipe_name))
@@ -252,71 +268,70 @@ ErrorCode HookClient::run(const ProcessInfo& target, const std::filesystem::path
         SavestateSnapshotView view{.slots = snapshot_engine_.slot_info(),
                                    .health_flags = snapshot_engine_.health_flags(),
                                    .commit_failed = snapshot_engine_.has_commit_failure()};
-        if (op == SlotOp::clear) {
-            if (!snapshot_engine_.clear_slot(slot)) {
-                view.error = ErrorCode::savestate_failed;
-                view.error_detail = "clear_slot failed";
+        view.busy = true;
+        savestate_listener(view);
+        SnapshotEngine::OperationResult res{};
+        const bool recovering = view.commit_failed && op != SlotOp::save;
+        const bool paused = status.paused != 0;
+        const bool parked = !view.commit_failed && status.savestate_ready &&
+            snapshot_engine_.park_barrier(res.detail, paused ? 400U : 3000U, cancel_.get());
+        if (recovering || parked) {
+            try {
+                if (op == SlotOp::clear) {
+                    res.ok = snapshot_engine_.clear_slot(slot, cancel_.get());
+                    if (!res.ok) res.detail = "clear_slot failed";
+                } else if (op == SlotOp::save) {
+                    result = exchange({.op = CommandOp::get_status});
+                    if (result != ErrorCode::ok || status.error != ErrorCode::ok) {
+                        res.error = result != ErrorCode::ok ? result : status.error;
+                        res.detail = "IPC get_status failed";
+                    } else if (!status.savestate_ready) {
+                        res.error = ErrorCode::savestate_unavailable;
+                        res.detail = "savestate not ready after park_barrier";
+                    } else {
+                        res = snapshot_engine_.save(slot, status.virtual_qpc, status.audio_virtual_qpc,
+                                                    status.cs_list_rva, cancel_.get());
+                    }
+                } else {
+                    res = snapshot_engine_.load(slot, cancel_.get());
+                    if (res.ok) {
+                        const bool flushed = audio_sink_.flush();
+                        result = exchange({.op = CommandOp::restore_virtual_qpc, .int_value = res.saved_virtual_qpc});
+                        res.ok = result == ErrorCode::ok && status.error == ErrorCode::ok;
+                        if (!res.ok) {
+                            res.error = ErrorCode::savestate_commit_failed;
+                            res.detail = "IPC restore_virtual_qpc failed";
+                            snapshot_engine_.enter_commit_failure(res.detail);
+                        }
+                        if (!flushed && !launch_context.audio_pipe_name.empty())
+                            log_line("audio", "Reader did not acknowledge the load flush");
+                    }
+                }
+            } catch (const std::bad_alloc&) {
+                res.ok = false;
+                res.error = ErrorCode::savestate_failed;
+                res.detail = "snapshot allocation failed";
             }
         } else {
-            view.busy = true;
-            savestate_listener(view);
-            SnapshotEngine::OperationResult res{};
-            const bool recovering = op == SlotOp::load && view.commit_failed;
-            const bool barrier_parked = !view.commit_failed && status.savestate_ready &&
-                                        snapshot_engine_.park_barrier(res.detail);
-            if (recovering || barrier_parked) {
-                try {
-                    if (op == SlotOp::save) {
-                        result = exchange({.op = CommandOp::get_status});
-                        if (result != ErrorCode::ok || status.error != ErrorCode::ok) {
-                            res.error = result != ErrorCode::ok ? result : status.error;
-                            res.detail = "IPC get_status failed";
-                        } else if (!status.savestate_ready) {
-                            res.error = ErrorCode::savestate_unavailable;
-                            res.detail = "savestate not ready after park_barrier";
-                        } else {
-                            res = snapshot_engine_.save(slot, status.virtual_qpc, status.audio_virtual_qpc,
-                                                        status.cs_list_rva);
-                        }
-                    } else {
-                        res = snapshot_engine_.load(slot);
-                        if (res.ok) {
-                            // Only IPC may advance the clocks before release_barrier unblocks the mixer.
-                            audio_sink_.flush();
-                            result = exchange({.op = CommandOp::restore_virtual_qpc, .int_value = res.saved_virtual_qpc});
-                            res.ok = result == ErrorCode::ok && status.error == ErrorCode::ok;
-                            if (!res.ok) {
-                                res.error = result != ErrorCode::ok ? result : status.error;
-                                res.detail = "IPC restore_virtual_qpc failed";
-                            }
-                        }
-                    }
-                } catch (const std::bad_alloc&) {
-                    res.ok = false;
-                    res.error = ErrorCode::savestate_failed;
-                    res.detail = "snapshot allocation failed";
-                }
-            } else if (view.commit_failed) {
-                res.error = ErrorCode::savestate_commit_failed;
-                res.detail = "load another slot or terminate the target";
-            } else {
-                res.error = status.savestate_ready ? ErrorCode::savestate_busy : ErrorCode::savestate_unavailable;
-                if (!status.savestate_ready) res.detail = "savestate not ready";
-            }
-            if ((barrier_parked || recovering) && !snapshot_engine_.has_commit_failure())
-                snapshot_engine_.release_barrier();
-            view.busy = false;
-            if (!res.ok) {
-                view.error = res.error == ErrorCode::ok ? ErrorCode::savestate_failed : res.error;
-                view.error_detail = res.detail;
-            }
-            else if (op == SlotOp::save)
-                view.notice = std::format("槽位 {} 已存档 · {:.1f} MB ({:.0f} ms)", slot + 1, res.size_mb, res.duration_ms);
-            else view.notice = std::format("槽位 {} 读档完成 ({:.0f} ms)", slot + 1, res.duration_ms);
+            res.error = status.savestate_ready ? ErrorCode::savestate_busy : ErrorCode::savestate_unavailable;
+            if (!status.savestate_ready) res.detail = "savestate not ready";
+            else if (paused && res.detail.starts_with("park_barrier wait=timeout"))
+                res.detail = "游戏处于暂停状态，未到达帧边界，请先继续运行后再存/读档";
+        }
+        view.commit_failed = snapshot_engine_.has_commit_failure();
+        commit_failed_.store(view.commit_failed);
+        if ((parked || recovering) && !view.commit_failed) snapshot_engine_.release_barrier();
+        view.busy = false;
+        if (!res.ok) {
+            view.error = res.error == ErrorCode::ok ? ErrorCode::savestate_failed : res.error;
+            view.error_detail = std::move(res.detail);
+        } else if (op == SlotOp::save) {
+            view.notice = std::format("槽位 {} 已存档 · {:.1f} MB ({:.0f} ms)", slot + 1, res.size_mb, res.duration_ms);
+        } else if (op == SlotOp::load) {
+            view.notice = std::format("槽位 {} 读档完成 ({:.0f} ms)", slot + 1, res.duration_ms);
         }
         view.slots = snapshot_engine_.slot_info();
         view.health_flags = snapshot_engine_.health_flags();
-        view.commit_failed = snapshot_engine_.has_commit_failure();
         if (view.error != ErrorCode::ok) {
             const auto operation = op == SlotOp::save ? "save" : op == SlotOp::load ? "load" : "clear";
             log_line("savestate", std::format("operate failed pid={} op={} slot={} error={} detail={} health_flags={:#x}",
@@ -329,8 +344,11 @@ ErrorCode HookClient::run(const ProcessInfo& target, const std::filesystem::path
     Work work;
     bool has_work = false;
     for (;;) {
+        if (terminate_requested_.load()) return ErrorCode::ok;
         const auto* command = has_work ? std::get_if<CommandPacket>(&work) : nullptr;
-        if (has_work) {
+        const bool failed = snapshot_engine_.has_commit_failure();
+        if (failed && snapshot_engine_.target_exited()) return ErrorCode::target_exited;
+        if (has_work && (!failed || (!command && std::get<SlotCommand>(work).op != SlotOp::save))) {
             if (command) {
                 result = exchange(*command);
                 if (result != ErrorCode::ok) return result;
@@ -341,14 +359,16 @@ ErrorCode HookClient::run(const ProcessInfo& target, const std::filesystem::path
                 } else if (status.error != ErrorCode::invalid_argument) return status.error;
             } else {
                 operate(std::get<SlotCommand>(work));
-                if (result != ErrorCode::ok) return result;
+                if (result != ErrorCode::ok && !snapshot_engine_.has_commit_failure()) return result;
             }
         }
 
         std::unique_lock lock(mutex_);
         auto ready = [this] { return stopping_ || !commands_.empty(); };
         bool timed_out = false;
-        if (status.savestate_enabled && !status.savestate_ready) {
+        if (snapshot_engine_.has_commit_failure()) {
+            changed_.wait_for(lock, 250ms, ready);
+        } else if (status.savestate_enabled && !status.savestate_ready) {
             timed_out = !changed_.wait_for(lock, 250ms, ready);
         } else if (status.effect == EffectState::pending) {
             const auto now = std::chrono::steady_clock::now();

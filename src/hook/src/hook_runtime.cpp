@@ -34,6 +34,9 @@ UnityTimeSetter original_set_ts{};
 UnityAdapter unity;
 std::optional<VirtualClock> clock_storage;
 std::optional<VirtualClock> audio_clock_storage;
+SRWLOCK game_clock_lock = SRWLOCK_INIT;
+bool game_user_paused = false;
+bool game_barrier_frozen = false;
 SRWLOCK audio_clock_lock = SRWLOCK_INIT;
 bool audio_user_paused = false;
 bool audio_barrier_frozen = false;
@@ -67,12 +70,16 @@ std::int64_t read_audio_qpc() noexcept {
     return audio_clock_storage->read_qpc();
 }
 
-void set_audio_barrier_frozen(bool frozen) noexcept {
+void set_barrier_frozen(bool frozen) noexcept {
+    AcquireSRWLockExclusive(&game_clock_lock);
+    game_barrier_frozen = frozen;
+    clock_storage->set_paused(game_user_paused || game_barrier_frozen);
     AcquireSRWLockExclusive(&audio_clock_lock);
     if (!frozen) restore_audio_locked();
     audio_barrier_frozen = frozen;
     audio_clock_storage->set_paused(audio_user_paused || audio_barrier_frozen);
     ReleaseSRWLockExclusive(&audio_clock_lock);
+    ReleaseSRWLockExclusive(&game_clock_lock);
 }
 
 extern "C" long long __cdecl audio_perf_counter() noexcept {
@@ -307,7 +314,9 @@ bool install_hooks() {
         };
         const std::span all(hooks);
         if (!prepare(all.first(all.size() - (all.back().target == nullptr ? 1U : 0U)))) return false;
+        AcquireSRWLockExclusive(&game_clock_lock);
         clock_storage.emplace(origins, real_qpc);
+        ReleaseSRWLockExclusive(&game_clock_lock);
         AcquireSRWLockExclusive(&audio_clock_lock);
         audio_clock_storage.emplace(origins, real_qpc);
         ReleaseSRWLockExclusive(&audio_clock_lock);
@@ -322,18 +331,22 @@ bool install_hooks() {
 
 void reset_clock_session() {
     sleep_scaling_enabled.store(false);
+    AcquireSRWLockExclusive(&game_clock_lock);
+    game_user_paused = false;
+    game_barrier_frozen = false;
     clock_storage->reset();
     AcquireSRWLockExclusive(&audio_clock_lock);
     audio_user_paused = false;
     audio_barrier_frozen = false;
     audio_clock_storage->reset();
     ReleaseSRWLockExclusive(&audio_clock_lock);
+    ReleaseSRWLockExclusive(&game_clock_lock);
     unity.reset_to_normal(clock_storage->state().revision);
 }
 
 void reset_session() {
-    savestate::disable();
     reset_clock_session();
+    savestate::disable();
 }
 
 StatusPacket execute(const CommandPacket& cmd) {
@@ -343,32 +356,38 @@ StatusPacket execute(const CommandPacket& cmd) {
         switch (cmd.op) {
             case CommandOp::get_status: break;
             case CommandOp::enable_savestate:
-                ok = savestate::enable(original_sleep, original_tick64, set_audio_barrier_frozen);
+                ok = savestate::enable(original_sleep, original_tick64, set_barrier_frozen);
                 break;
             case CommandOp::restore_virtual_qpc:
+                AcquireSRWLockExclusive(&game_clock_lock);
                 ok = clock.restore_virtual_qpc(cmd.int_value);
+                ReleaseSRWLockExclusive(&game_clock_lock);
                 AcquireSRWLockExclusive(&audio_clock_lock);
                 restore_audio_locked();
                 ReleaseSRWLockExclusive(&audio_clock_lock);
                 break;
             case CommandOp::set_speed:
             case CommandOp::set_paused: {
+                AcquireSRWLockExclusive(&game_clock_lock);
                 ok = cmd.op == CommandOp::set_speed ? clock.set_speed(cmd.value) :
-                     (cmd.flag <= 1 && clock.set_paused(cmd.flag != 0));
-                if (ok) {
-                    const auto state = clock.state();
-                    if (cmd.op == CommandOp::set_paused) {
-                        AcquireSRWLockExclusive(&audio_clock_lock);
-                        audio_user_paused = state.paused;
-                        audio_clock_storage->set_paused(audio_user_paused || audio_barrier_frozen);
-                        ReleaseSRWLockExclusive(&audio_clock_lock);
-                    }
-                    unity.queue_state(state.speed, state.paused, state.revision);
+                     (cmd.flag <= 1 && clock.set_paused(cmd.flag != 0 || game_barrier_frozen));
+                if (ok && cmd.op == CommandOp::set_paused) {
+                    game_user_paused = cmd.flag != 0;
+                    AcquireSRWLockExclusive(&audio_clock_lock);
+                    audio_user_paused = game_user_paused;
+                    audio_clock_storage->set_paused(audio_user_paused || audio_barrier_frozen);
+                    ReleaseSRWLockExclusive(&audio_clock_lock);
                 }
+                const auto state = clock.state();
+                const bool paused = game_user_paused;
+                ReleaseSRWLockExclusive(&game_clock_lock);
+                if (ok) unity.queue_state(state.speed, paused, state.revision);
                 break;
             }
             case CommandOp::step_ms:
+                AcquireSRWLockExclusive(&game_clock_lock);
                 ok = clock.step_ms(cmd.value);
+                ReleaseSRWLockExclusive(&game_clock_lock);
                 if (ok) unity.request_step(clock.state().revision);
                 break;
             case CommandOp::set_sleep_scaling:
@@ -390,7 +409,9 @@ StatusPacket execute(const CommandPacket& cmd) {
     if (!ok && cmd.magic == ipc_magic && cmd.op == CommandOp::enable_savestate)
         status.error = ErrorCode::savestate_unavailable;
     status.speed = state.speed;
-    status.paused = state.paused;
+    AcquireSRWLockShared(&game_clock_lock);
+    status.paused = game_user_paused;
+    ReleaseSRWLockShared(&game_clock_lock);
     status.sleep_scaling = sleep_scaling_enabled.load();
     status.revision = state.revision;
     status.virtual_qpc = clock.read_qpc();

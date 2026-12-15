@@ -5,6 +5,7 @@
 #include "timetransle/shared/process_util.hpp"
 #include "timetransle/shared/win_handle.hpp"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -64,6 +65,8 @@ private:
     std::uint32_t target_pid_{};
     bool connected_{};
     bool stopping_{};
+    std::atomic<bool> commit_failed_{false};
+    std::atomic<bool> terminate_requested_{false};
     std::thread worker_;
 };
 } // namespace timetransle::controller

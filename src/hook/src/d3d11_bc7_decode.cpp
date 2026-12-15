@@ -122,7 +122,11 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture(ID3D11Device* device, const D3D1
     const HRESULT hr = create_texture(device, &rewritten, initial ? data.data() : nullptr, texture);
     if (SUCCEEDED(hr) && texture && *texture) {
         const DXGI_FORMAT meta = desc->Format;
-        (*texture)->SetPrivateData(kBc7MetaGuid, sizeof(meta), &meta);
+        if (FAILED((*texture)->SetPrivateData(kBc7MetaGuid, sizeof(meta), &meta))) {
+            (*texture)->Release();
+            *texture = nullptr;
+            return create_texture(device, desc, initial, texture);
+        }
     }
     return hr;
 }
@@ -130,7 +134,7 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture(ID3D11Device* device, const D3D1
 HRESULT STDMETHODCALLTYPE hooked_create_view(ID3D11Device* device, ID3D11Resource* resource,
                                              const D3D11_SHADER_RESOURCE_VIEW_DESC* desc,
                                              ID3D11ShaderResourceView** view) {
-    if (!savestate::is_enabled() || !resource || !desc || rgba_format(desc->Format) == DXGI_FORMAT_UNKNOWN ||
+    if (!resource || !desc || rgba_format(desc->Format) == DXGI_FORMAT_UNKNOWN ||
         !was_bc7(resource)) return create_view(device, resource, desc, view);
     auto rewritten = *desc;
     rewritten.Format = rgba_format(desc->Format);
@@ -147,7 +151,7 @@ Update1 update1{};
 void upload(auto original, auto* context, ID3D11Resource* resource, UINT subresource, const D3D11_BOX* box,
             const void* source, UINT pitch, UINT depth_pitch, auto... flags) {
     const auto forward = [&] { original(context, resource, subresource, box, source, pitch, depth_pitch, flags...); };
-    if (!savestate::is_enabled() || !resource || !source) return forward();
+    if (!resource || !source) return forward();
     D3D11_RESOURCE_DIMENSION dim{};
     resource->GetType(&dim);
     if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D || !was_bc7(resource)) return forward();

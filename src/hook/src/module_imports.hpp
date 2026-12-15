@@ -59,12 +59,13 @@ struct ImportPatch {
         : name(symbol), replacement(std::bit_cast<void*>(detour)), original(reinterpret_cast<void**>(saved)) {}
 };
 
-inline void patch_imports(HMODULE module, const char* library, std::initializer_list<ImportPatch> patches) {
+inline std::size_t patch_imports(HMODULE module, const char* library, std::initializer_list<ImportPatch> patches) {
     auto* base = reinterpret_cast<std::byte*>(module);
     auto* dos = reinterpret_cast<PIMAGE_DOS_HEADER>(base);
     auto* headers = reinterpret_cast<PIMAGE_NT_HEADERS>(base + dos->e_lfanew);
     const auto& directory = headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!directory.VirtualAddress) return;
+    if (!directory.VirtualAddress) return 0;
+    std::size_t patched = 0;
     auto* descriptor = reinterpret_cast<PIMAGE_IMPORT_DESCRIPTOR>(base + directory.VirtualAddress);
     for (; descriptor->Name; ++descriptor) {
         if (!descriptor->OriginalFirstThunk ||
@@ -77,11 +78,16 @@ inline void patch_imports(HMODULE module, const char* library, std::initializer_
             auto** slot = reinterpret_cast<void**>(&imports->u1.Function);
             for (const auto& patch : patches) {
                 if (std::strcmp(reinterpret_cast<const char*>(entry->Name), patch.name) != 0) continue;
-                if (!patch.replacement || *slot == patch.replacement) break;
+                if (!patch.replacement) break;
+                if (*slot == patch.replacement) {
+                    ++patched;
+                    break;
+                }
                 DWORD protection{};
                 if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &protection)) {
                     if (patch.original && !*patch.original) *patch.original = *slot;
                     *slot = patch.replacement;
+                    ++patched;
                     DWORD ignored{};
                     VirtualProtect(slot, sizeof(void*), protection, &ignored);
                 }
@@ -89,6 +95,7 @@ inline void patch_imports(HMODULE module, const char* library, std::initializer_
             }
         }
     }
+    return patched;
 }
 
 }  // namespace timetransle::hook

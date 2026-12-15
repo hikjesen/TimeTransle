@@ -4,11 +4,12 @@
 
 namespace timetransle::hook::savestate {
 
-using FreezeAudio = void (*)(bool) noexcept;
-bool enable(decltype(&Sleep) real_sleep, decltype(&GetTickCount64) real_tick, FreezeAudio freeze) noexcept;
+using FreezeClocks = void (*)(bool) noexcept;
+bool enable(decltype(&Sleep) real_sleep, decltype(&GetTickCount64) real_tick, FreezeClocks freeze) noexcept;
 void maybe_park_if_requested() noexcept;
 [[nodiscard]] bool is_rollback_thread() noexcept;
 void disable() noexcept;
+void on_thread_detach() noexcept;
 void on_dll_loaded() noexcept;
 [[nodiscard]] bool has_pending_audio_restore() noexcept;
 bool consume_pending_audio_restore(std::int64_t& qpc) noexcept;

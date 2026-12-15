@@ -14,7 +14,7 @@ public:
 
     bool start(const std::wstring& pipe_name);
     void stop();
-    void flush();
+    bool flush();
     void set_paused(bool paused);
 
 private:

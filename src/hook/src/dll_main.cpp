@@ -1,12 +1,6 @@
-#include <Windows.h>
+#include "savestate_hooks.hpp"
 
-BOOL APIENTRY DllMain(
-    const HMODULE module,
-    const DWORD reason,
-    LPVOID) {
-    if (reason == DLL_PROCESS_ATTACH) {
-        DisableThreadLibraryCalls(module);
-    }
-
+BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
+    if (reason == DLL_THREAD_DETACH) timetransle::hook::savestate::on_thread_detach();
     return TRUE;
 }
