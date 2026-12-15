@@ -66,6 +66,14 @@ enum class ErrorCode : std::uint32_t {
     savestate_failed,
     launch_failed,
     runtime_missing,
+    savestate_busy,
+    savestate_va_conflict,
+    savestate_dib_changed,
+    savestate_sys_heap_breached,
+    savestate_foreign_audio,
+    savestate_midi_active,
+    savestate_pin_full,
+    savestate_commit_failed,
 };
 
 [[nodiscard]] inline std::string_view to_string(const ErrorCode code) noexcept {
@@ -89,9 +97,35 @@ enum class ErrorCode : std::uint32_t {
         case ErrorCode::savestate_failed: return "SAVESTATE_FAILED";
         case ErrorCode::launch_failed: return "LAUNCH_FAILED";
         case ErrorCode::runtime_missing: return "RUNTIME_MISSING";
+        case ErrorCode::savestate_busy: return "SAVESTATE_BUSY";
+        case ErrorCode::savestate_va_conflict: return "SAVESTATE_VA_CONFLICT";
+        case ErrorCode::savestate_dib_changed: return "SAVESTATE_DIB_CHANGED";
+        case ErrorCode::savestate_sys_heap_breached: return "SAVESTATE_SYS_HEAP_BREACHED";
+        case ErrorCode::savestate_foreign_audio: return "SAVESTATE_FOREIGN_AUDIO";
+        case ErrorCode::savestate_midi_active: return "SAVESTATE_MIDI_ACTIVE";
+        case ErrorCode::savestate_pin_full: return "SAVESTATE_PIN_FULL";
+        case ErrorCode::savestate_commit_failed: return "SAVESTATE_COMMIT_FAILED";
     }
     return "INTERNAL_ERROR";
 }
+
+enum HealthFlag : std::uint32_t {
+    health_none = 0,
+    health_sys_heap_breached = 1U << 0,
+    health_alloc_track_overflow = 1U << 1,
+    health_pin_table_full = 1U << 2,
+    health_dib_changed = 1U << 3,
+    health_foreign_audio_loaded = 1U << 4,
+    health_midi_active = 1U << 5,
+    health_audioses_loaded = 1U << 6,
+};
+
+enum class ThreadDomain : std::uint32_t {
+    unknown = 0,
+    rollback = 1,
+    system = 2,
+    tool = 3,
+};
 
 struct CommandPacket {
     std::uint32_t magic{ipc_magic};
@@ -118,13 +152,10 @@ struct StatusPacket {
     std::uint64_t sys_heap_base{};
     std::uint64_t sys_heap_size{};
     std::uint64_t cs_debug_slist_rva{};
-};
-
-inline constexpr std::size_t pinned_va_capacity = 16384;
-struct PinnedVaTable {
-    volatile LONG count;
-    LONG reserved;
-    std::uint64_t bases[pinned_va_capacity];
+    std::uint32_t health_flags{};
+    std::uint32_t reserved_status{};
+    std::uint64_t sys_heap_peak_bytes{};
+    std::int64_t audio_virtual_qpc{};
 };
 
 inline std::wstring barrier_req_name(std::uint32_t pid) {
@@ -139,8 +170,16 @@ inline std::wstring barrier_go_name(std::uint32_t pid) {
     return L"Local\\TimeTransle.BarrierGo." + std::to_wstring(pid);
 }
 
-inline std::wstring pinned_va_name(std::uint32_t pid) {
-    return L"Local\\TimeTransle.PinnedVA." + std::to_wstring(pid);
+inline std::wstring barrier_park_wake_name(std::uint32_t pid) {
+    return L"Local\\TimeTransle.BarrierParkWake." + std::to_wstring(pid);
+}
+
+inline std::wstring present_gate_go_name(std::uint32_t pid) {
+    return L"Local\\TimeTransle.PresentGateGo." + std::to_wstring(pid);
+}
+
+inline std::wstring savestate_shared_name(std::uint32_t pid) {
+    return L"Local\\TimeTransle.SavestateV2." + std::to_wstring(pid);
 }
 
 struct HookBootstrap {
@@ -153,7 +192,7 @@ static_assert(std::is_trivially_copyable_v<CommandPacket>);
 static_assert(std::is_trivially_copyable_v<StatusPacket>);
 static_assert(std::is_trivially_copyable_v<HookBootstrap>);
 static_assert(sizeof(CommandPacket) == 32);
-static_assert(sizeof(StatusPacket) == 88);
+static_assert(sizeof(StatusPacket) == 112);
 
 [[nodiscard]] inline bool pipe_read_exact(
     const HANDLE pipe,

@@ -4,8 +4,8 @@
 IDI_TIMETRANSLE ICON "timetransle.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,1,5,0
- PRODUCTVERSION 0,1,5,0
+ FILEVERSION 0,3,1,0
+ PRODUCTVERSION 0,3,1,0
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 #ifdef _DEBUG
  FILEFLAGS VS_FF_DEBUG
@@ -22,11 +22,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "TimeTransle"
             VALUE "FileDescription", "TimeTransle Controller"
-            VALUE "FileVersion", "0.1.5"
+            VALUE "FileVersion", "0.3.1"
             VALUE "InternalName", "TimeTransleController"
             VALUE "OriginalFilename", "TimeTransleController.exe"
             VALUE "ProductName", "TimeTransle"
-            VALUE "ProductVersion", "0.1.5"
+            VALUE "ProductVersion", "0.3.1"
         END
     END
     BLOCK "VarFileInfo"

@@ -4,7 +4,7 @@ param(
     [string] $Configuration = 'Release',
 
     [ValidatePattern('^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$')]
-    [string] $Version = '0.3.0',
+    [string] $Version = '0.3.1',
 
     [switch] $SkipBuild,
 
@@ -166,6 +166,22 @@ $nativeLicenses = @(
             (Join-Path $repoRoot 'out\build\windows-x64\_deps\webview2-src\LICENSE.txt'),
             (Join-Path $repoRoot 'out\build\windows-x64\_deps\webview2-src\NOTICE.txt')
         )
+    },
+    @{
+        Name = 'miniaudio'
+        Version = '0.11.25'
+        License = 'MIT-0 / Public Domain'
+        Files = @(
+            (Join-Path $repoRoot 'third_party\miniaudio\LICENSE')
+        )
+    },
+    @{
+        Name = 'bcdec'
+        Version = '0.985'
+        License = 'MIT / The Unlicense'
+        Files = @(
+            (Join-Path $repoRoot 'third_party\bcdec\LICENSE')
+        )
     }
 )
 
@@ -173,6 +189,8 @@ $noticeRows = [System.Collections.Generic.List[string]]::new()
 if (Test-Path -LiteralPath $runtimeSource -PathType Container) {
     $noticeRows.Add('DXVK 2.7.1 | zlib | https://github.com/doitsujin/dxvk')
     $noticeRows.Add('Mesa3D (Lavapipe / llvmpipe) 26.3.1 | MIT | https://www.mesa3d.org/')
+    $noticeRows.Add('DSOAL r699 | LGPL-2.1-or-later | runtime/dsoal/licenses/DSOAL-License.txt')
+    $noticeRows.Add('OpenAL Soft 1.25.2 | LGPL-2.1-or-later | runtime/dsoal/licenses/OpenALSoft-License.txt')
 }
 foreach ($dependency in $nativeLicenses) {
     $copiedNames = [System.Collections.Generic.List[string]]::new()

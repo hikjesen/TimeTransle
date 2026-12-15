@@ -14,4 +14,9 @@
 
 ## 当前方向
 
-`master` 当前维护 v0.3.0 时间控制与零污染软渲染即时存读档架构。历史原型仍保留于 `archive/checkpoint-mvp` 分支。
+`master` 当前维护 v0.3.1 时间控制与零污染软渲染即时存读档架构。历史原型仍保留于 `archive/checkpoint-mvp` 分支。
+
+## 模型调用约定
+
+- 问题分析默认使用 Codex CLI 的 `gpt-6.3-astra`，设置 `model_reasoning_effort="max"`。编码实现默认使用同一模型，设置 `model_reasoning_effort="high"` 或 `"xhigh"`。
+- 遇到额度不足或限流时，立即停止并通知用户换号，禁止自动回退至其他模型或通道。

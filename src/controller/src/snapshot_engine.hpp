@@ -3,7 +3,10 @@
 #include "timetransle/shared/ipc_protocol.hpp"
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <string>
 
 namespace timetransle::controller {
 class SnapshotEngine {
@@ -23,19 +26,24 @@ public:
         double size_mb{};
         double duration_ms{};
         std::string saved_at;
+        std::string detail;
     };
 
     SnapshotEngine();
     ~SnapshotEngine();
-    bool attach_session(std::uint32_t pid);
+    bool attach_session(std::uint32_t pid, std::uint32_t main_tid = 0);
     void clear();
-    bool park_barrier(std::uint32_t timeout_ms = 3000);
+    bool park_barrier(std::string& detail, std::uint32_t timeout_ms = 3000);
     void release_barrier();
-    OperationResult save(std::size_t slot, std::int64_t virtual_qpc, std::uint64_t cs_list_rva,
-                         std::uint64_t cs_debug_slist_rva, std::uint64_t sys_heap_base, std::uint64_t sys_heap_size);
+    OperationResult save(std::size_t slot, std::int64_t virtual_qpc, std::int64_t audio_virtual_qpc,
+                         std::uint64_t cs_list_rva);
     OperationResult load(std::size_t slot);
     bool clear_slot(std::size_t slot);
     std::array<SlotInfo, slot_count> slot_info() const;
+    std::uint32_t health_flags() const;
+    std::uint64_t sys_heap_peak_bytes() const;
+    bool has_commit_failure() const;
+    bool terminate_target();
 
 private:
     struct Session;

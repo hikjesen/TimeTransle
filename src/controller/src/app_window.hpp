@@ -33,7 +33,7 @@ private:
     void post_status();
     void post_settings();
     void save_placement();
-    void attach(TargetIdentity identity);
+    void attach(TargetIdentity identity, LaunchContext launch_context = {});
     void launch_software(std::string path);
     void handle_slot(std::string_view action, std::size_t slot);
     void end_session(bool graceful);

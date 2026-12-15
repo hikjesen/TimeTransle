@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <charconv>
 #include <commdlg.h>
+#include <format>
 #include <shellapi.h>
 #include <shlobj.h>
 
@@ -34,6 +35,15 @@ struct CoTaskMemStringDeleter {
 };
 
 using CoTaskMemString = std::unique_ptr<wchar_t, CoTaskMemStringDeleter>;
+
+void terminate_suspended_process(const std::uint32_t pid, UniqueHandle& main_thread) {
+    if (!main_thread.valid()) return;
+    const auto process_id = pid ? pid : GetProcessIdOfThread(main_thread.get());
+    UniqueHandle process(OpenProcess(PROCESS_TERMINATE, FALSE, process_id));
+    if (process.valid()) TerminateProcess(process.get(), 1);
+    main_thread.reset();
+}
+
 [[nodiscard]] std::optional<std::filesystem::path> executable_path() {
     std::wstring buffer(32'768, L'\0');
     const auto length = GetModuleFileNameW(
@@ -300,9 +310,12 @@ LRESULT AppWindow::handle_message(
         case WM_TIMER:
             if (w_parameter == target_monitor_timer && target_process_.valid() &&
                 WaitForSingleObject(target_process_.get(), 0) == WAIT_OBJECT_0) {
+                const bool had_slots = std::any_of(savestate_view_.slots.begin(), savestate_view_.slots.end(),
+                    [](const SnapshotEngine::SlotInfo& slot) { return slot.occupied; });
                 end_session(false);
                 state_ = "exited";
                 status_.error = ErrorCode::target_exited;
+                if (had_slots) savestate_view_.notice = "目标进程已退出，内存存档槽已失效。";
                 post_status();
             }
             return 0;
@@ -333,6 +346,15 @@ LRESULT AppWindow::handle_message(
             if (scanner_.joinable()) scanner_.join();
             end_session(true);
             if (launcher_.joinable()) launcher_.join();
+            {
+                std::lock_guard lock(updates_mutex_);
+                if (launch_result_) {
+                    terminate_suspended_process(
+                        launch_result_->process ? launch_result_->process->pid : 0,
+                        launch_result_->main_thread);
+                    launch_result_.reset();
+                }
+            }
             if (webview_controller_) webview_controller_->Close();
             PostQuitMessage(0);
             return 0;
@@ -648,8 +670,11 @@ void AppWindow::post_status() {
           {"runtime", runtime}, {"effect", effect_name(status_.effect)},
           {"savestateEnabled", status_.savestate_enabled != 0}, {"savestateReady", status_.savestate_ready != 0},
           {"savestateBusy", savestate_view_.busy}, {"activeSlot", active_slot_}, {"slots", std::move(slots)},
+          {"savestateHealthFlags", status_.health_flags | savestate_view_.health_flags},
+          {"savestateCommitFailed", savestate_view_.commit_failed},
           {"savestateNotice", savestate_view_.notice.empty() ? Json(nullptr) : Json(savestate_view_.notice)},
           {"savestateError", savestate_view_.error == ErrorCode::ok ? Json(nullptr) : Json(to_string(savestate_view_.error))},
+          {"savestateErrorDetail", savestate_view_.error_detail.empty() ? Json(nullptr) : Json(savestate_view_.error_detail)},
           {"error", status_.error == ErrorCode::ok ? Json(nullptr) : Json(to_string(status_.error))}});
 }
 
@@ -697,6 +722,15 @@ void AppWindow::dispatch(const Json& message) {
         end_session(true);
         target_.reset();
         state_ = "idle";
+        post_status();
+    } else if (type == "terminateTarget") {
+        const bool had_slots = std::any_of(savestate_view_.slots.begin(), savestate_view_.slots.end(),
+            [](const SnapshotEngine::SlotInfo& slot) { return slot.occupied; });
+        client_.terminate_target();
+        end_session(false);
+        state_ = "exited";
+        status_.error = ErrorCode::target_exited;
+        if (had_slots) savestate_view_.notice = "目标进程已退出，内存存档槽已失效。";
         post_status();
     } else if (type == "setSpeed") {
         client_.submit({.op = CommandOp::set_speed,
@@ -753,17 +787,26 @@ void AppWindow::handle_shortcut(size_t action) {
 }
 
 void AppWindow::handle_slot(std::string_view action, std::size_t slot) {
-    if (slot >= SnapshotEngine::slot_count || !status_.savestate_enabled) return;
+    const bool recovery_load = action == "loadState" && savestate_view_.commit_failed;
+    const bool occupied = slot < SnapshotEngine::slot_count && savestate_view_.slots[slot].occupied;
+    const auto reject = [&](bool enqueue_failed) {
+        log_line("savestate", std::format("rejected action={} slot={} enabled={} ready={} busy={} occupied={} "
+                                         "commit_failed={} enqueue_failed={}",
+                 action, slot + 1, status_.savestate_enabled, status_.savestate_ready, savestate_view_.busy,
+                 occupied, savestate_view_.commit_failed, enqueue_failed));
+    };
+    if (slot >= SnapshotEngine::slot_count || (!status_.savestate_enabled && !recovery_load)) return reject(false);
     if (action == "selectSlot") {
         active_slot_ = slot;
         post_status();
         return;
     }
-    if (savestate_view_.busy || !status_.savestate_ready) return;
-    if (action == "saveState") client_.save_slot(slot);
-    else if (!savestate_view_.slots[slot].occupied) return;
-    else if (action == "loadState") client_.load_slot(slot);
-    else client_.clear_slot(slot);
+    if (savestate_view_.busy || (!status_.savestate_ready && !recovery_load) ||
+        (action != "saveState" && !occupied) || (action == "saveState" && savestate_view_.commit_failed))
+        return reject(false);
+    const bool queued = action == "saveState" ? client_.save_slot(slot) :
+                        action == "loadState" ? client_.load_slot(slot) : client_.clear_slot(slot);
+    if (!queued) return reject(true);
     savestate_view_.busy = true;
     post_status();
 }
@@ -811,13 +854,14 @@ void AppWindow::end_session(bool graceful) {
     status_ = {};
 }
 
-void AppWindow::attach(TargetIdentity identity) {
+void AppWindow::attach(TargetIdentity identity, LaunchContext launch_context) {
     end_session(true);
     enable_savestate_ = identity.enable_savestate;
     target_process_.reset(OpenProcess(SYNCHRONIZE, FALSE, identity.pid));
     target_ = query_process(identity.pid);
     if (!target_ || target_->creation_time != identity.creation_time) {
         target_.reset();
+        terminate_suspended_process(identity.pid, launch_context.main_thread);
         apply_status({.error = ErrorCode::target_exited});
         return;
     }
@@ -835,6 +879,7 @@ void AppWindow::attach(TargetIdentity identity) {
     }, reinterpret_cast<LPARAM>(&*target_));
     const auto exe = executable_path();
     if (!exe) {
+        terminate_suspended_process(identity.pid, launch_context.main_thread);
         apply_status({.error = ErrorCode::internal_error});
         return;
     }
@@ -849,16 +894,20 @@ void AppWindow::attach(TargetIdentity identity) {
         std::lock_guard lock(updates_mutex_);
         latest_savestate_ = std::move(view);
         PostMessageW(window_, worker_update, 0, 0);
-    });
+    }, std::move(launch_context));
 }
 
 void AppWindow::apply_status(StatusPacket packet) {
     if (packet.error == ErrorCode::ok) {
         state_ = "attached";
     } else {
+        const bool had_slots = std::any_of(savestate_view_.slots.begin(), savestate_view_.slots.end(),
+            [](const SnapshotEngine::SlotInfo& slot) { return slot.occupied; });
         if (target_process_.valid() && WaitForSingleObject(target_process_.get(), 0) == WAIT_OBJECT_0)
             packet.error = ErrorCode::target_exited;
         end_session(false);
+        if (packet.error == ErrorCode::target_exited && had_slots)
+            savestate_view_.notice = "目标进程已退出，内存存档槽已失效。";
         switch (packet.error) {
             case ErrorCode::elevation_required: state_ = "elevationRequired"; break;
             case ErrorCode::target_exited: state_ = "exited"; break;
@@ -961,9 +1010,16 @@ void AppWindow::deliver_updates() {
     if (launch) {
         const bool cancelled = launcher_.get_stop_token().stop_requested();
         launcher_.join();
-        if (!cancelled) {
-            if (launch->process) attach({launch->process->pid, launch->process->creation_time, true});
-            else apply_status({.error = launch->error});
+        if (cancelled) {
+            terminate_suspended_process(launch->process ? launch->process->pid : 0, launch->main_thread);
+        } else if (launch->process) {
+            const TargetIdentity identity{launch->process->pid, launch->process->creation_time, true};
+            LaunchContext context{std::move(launch->main_thread), launch->main_tid,
+                                  std::move(launch->audio_pipe_name)};
+            attach(identity, std::move(context));
+        } else {
+            terminate_suspended_process(0, launch->main_thread);
+            apply_status({.error = launch->error});
         }
     }
     for (const auto& message : messages) post(message);

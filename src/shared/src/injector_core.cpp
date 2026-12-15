@@ -70,9 +70,18 @@ private:
 [[nodiscard]] std::optional<std::uintptr_t> find_remote_module(
     const std::uint32_t pid,
     const std::wstring_view module_name) {
-    UniqueHandle snapshot{CreateToolhelp32Snapshot(
-        TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32,
-        pid)};
+    UniqueHandle snapshot;
+    for (int attempt = 0; attempt < 25; ++attempt) {
+        snapshot.reset(CreateToolhelp32Snapshot(
+            TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32,
+            pid));
+        if (snapshot.valid()) break;
+        const DWORD err = GetLastError();
+        if (err != ERROR_BAD_LENGTH && err != ERROR_PARTIAL_COPY) {
+            return std::nullopt;
+        }
+        Sleep(5);
+    }
     if (!snapshot.valid()) {
         return std::nullopt;
     }
@@ -166,7 +175,12 @@ ErrorCode inject_hook_dll(
             local_kernel32 == nullptr
                 ? nullptr
                 : GetProcAddress(local_kernel32, "LoadLibraryW");
-        const auto remote_kernel32 = find_remote_module(pid, L"kernel32.dll");
+        auto remote_kernel32 = find_remote_module(pid, L"kernel32.dll");
+        if (!remote_kernel32.has_value() && local_kernel32 != nullptr) {
+            // Fresh CREATE_SUSPENDED processes have not initialized PEB.Ldr yet.
+            // kernel32.dll is a KnownDLL mapped at the identical base in same-arch processes.
+            remote_kernel32 = reinterpret_cast<std::uintptr_t>(local_kernel32);
+        }
         if (local_load_lib == nullptr || !remote_kernel32.has_value()) {
             return ErrorCode::dll_load_failed;
         }

@@ -28,6 +28,9 @@ export interface ControllerState {
   slots: SavestateSlotSummary[];
   savestateNotice: string | null;
   savestateErrorText: string | null;
+  savestateErrorDetail: string | null;
+  savestateHealthFlags: number;
+  savestateCommitFailed: boolean;
 }
 
 export function createInitialControllerState(connected: boolean): ControllerState {
@@ -39,7 +42,8 @@ export function createInitialControllerState(connected: boolean): ControllerStat
     errorCode: null, errorText: null, notice: null,
     savestateEnabled: false, savestateReady: false, savestateBusy: false, activeSlot: 0,
     slots: [0, 1, 2].map(index => ({ index, occupied: false, sizeMb: 0, lastMs: 0, savedAt: '' })),
-    savestateNotice: null, savestateErrorText: null,
+    savestateNotice: null, savestateErrorText: null, savestateErrorDetail: null,
+    savestateHealthFlags: 0, savestateCommitFailed: false,
   };
 }
 
@@ -60,6 +64,14 @@ const errors: Record<string, string> = {
   INTERNAL_ERROR: '控制器发生内部错误。',
   SAVESTATE_UNAVAILABLE: '当前目标未启用软渲染存读档，请通过“软渲染启动”打开游戏。',
   SAVESTATE_FAILED: '存读档操作失败，目标状态保持不变。',
+  SAVESTATE_BUSY: '目标正忙（系统锁占用中），请稍后再按。',
+  SAVESTATE_VA_CONFLICT: '内存地址已被占用，已拒绝读档以保护当前进程。',
+  SAVESTATE_DIB_CHANGED: '窗口尺寸或全屏状态已变化，请恢复原状后再读档。',
+  SAVESTATE_SYS_HEAP_BREACHED: '系统堆隔离已耗尽，请重启游戏后再使用存读档。',
+  SAVESTATE_FOREIGN_AUDIO: '检测到系统音频组件加载，已禁用存读档以防闪退。',
+  SAVESTATE_MIDI_ACTIVE: '当前使用 MIDI 音频模式，请切换为 WAV 音频后再使用存读档。',
+  SAVESTATE_PIN_FULL: '内存锚定表已满，请清空不需要的槽位后重试。',
+  SAVESTATE_COMMIT_FAILED: '读档写入中断，目标已保持冻结；可尝试读取其他槽位或结束进程。',
   LAUNCH_FAILED: '无法以软渲染模式启动所选程序。',
   RUNTIME_MISSING: '缺少软渲染运行时（runtime/dxvk 或 runtime/mesa）。',
 };
@@ -115,6 +127,10 @@ export function controllerReducer(state: ControllerState, action: Action): Contr
         savestateNotice: action.savestateNotice === undefined ? state.savestateNotice : action.savestateNotice,
         savestateErrorText: action.savestateError === undefined ? state.savestateErrorText :
           action.savestateError && (errors[action.savestateError] ?? action.savestateError),
+        savestateErrorDetail: action.savestateErrorDetail === undefined && action.savestateError === undefined
+          ? state.savestateErrorDetail : action.savestateErrorDetail ?? null,
+        savestateHealthFlags: action.savestateHealthFlags ?? state.savestateHealthFlags,
+        savestateCommitFailed: action.savestateCommitFailed ?? state.savestateCommitFailed,
       };
     }
     case 'processList':

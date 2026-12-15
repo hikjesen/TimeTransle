@@ -105,7 +105,9 @@ export function App() {
   const { settings } = state;
   const activeSlotOccupied = state.slots.some(slot => slot.index === state.activeSlot && slot.occupied);
   const savestateStatus = state.savestateBusy ? '正在存读档…'
-    : state.savestateErrorText ? '操作失败' : state.savestateNotice;
+    : state.savestateErrorText ?? state.savestateNotice;
+  const savestateTooltip = state.savestateErrorText && state.savestateErrorDetail
+    ? `${state.savestateErrorText}\n${state.savestateErrorDetail}` : savestateStatus;
 
   function updateSettings(next: AppSettings) {
     dispatch({ type: 'settings', settings: next });
@@ -348,7 +350,7 @@ export function App() {
           <span aria-hidden="true">·</span>
         </>}
         {savestateStatus ? (
-          <span className={styles.targetStatus} title={state.savestateBusy ? undefined : state.savestateErrorText ?? savestateStatus}>
+          <span className={styles.targetStatus} title={state.savestateBusy ? undefined : savestateTooltip ?? undefined}>
             {savestateStatus}
           </span>
         ) : state.errorText ? (
@@ -361,7 +363,7 @@ export function App() {
           onClick={() => setDetailsOpen(true)} aria-label="查看错误详情">!</button>}
       </div>
 
-      {state.savestateEnabled && (
+      {(state.savestateEnabled || state.savestateCommitFailed) && (
         <div className={styles.savestateBar} role="group" aria-label="即时存读档">
           {state.slots.map(slot => (
             <button key={slot.index} className={styles.slotPill}
@@ -372,12 +374,18 @@ export function App() {
                 bridge.send({ type: 'selectSlot', slot: slot.index });
               }}>{slot.index + 1}</button>
           ))}
-          <button className={styles.toolButton} disabled={!state.savestateReady || state.savestateBusy}
+          <button className={styles.toolButton} disabled={!state.savestateReady || state.savestateBusy || state.savestateCommitFailed}
             title={settings.shortcuts.saveState?.label ?? '未绑定快捷键'}
             onClick={() => bridge.send({ type: 'saveState', slot: state.activeSlot })}>存档</button>
-          <button className={styles.toolButton} disabled={!state.savestateReady || state.savestateBusy || !activeSlotOccupied}
+          <button className={styles.toolButton}
+            disabled={(!state.savestateReady && !state.savestateCommitFailed) || state.savestateBusy || !activeSlotOccupied}
             title={settings.shortcuts.loadState?.label ?? '未绑定快捷键'}
             onClick={() => bridge.send({ type: 'loadState', slot: state.activeSlot })}>读档</button>
+        </div>
+      )}
+      {state.savestateCommitFailed && (
+        <div className={styles.errorBox} role="alert">
+          <button onClick={() => bridge.send({ type: 'terminateTarget' })}>结束目标进程</button>
         </div>
       )}
 

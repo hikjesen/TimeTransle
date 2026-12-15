@@ -2,21 +2,23 @@
 #include "timetransle/shared/win_handle.hpp"
 
 #include <shlobj.h>
-#include <tlhelp32.h>
 #include <winioctl.h>
 
 #include <algorithm>
 #include <array>
-#include <chrono>
+#include <atomic>
 #include <cstring>
 #include <format>
 #include <fstream>
 #include <map>
+#include <vector>
 
 namespace timetransle::controller {
 namespace {
 namespace fs = std::filesystem;
 constexpr std::array dxvk_names{L"d3d8.dll", L"d3d9.dll", L"d3d10core.dll", L"d3d11.dll", L"dxgi.dll"};
+constexpr std::array dsoal_names{L"dsound.dll", L"dsoal-aldrv.dll"};
+std::atomic_uint64_t next_audio_pipe{};
 
 MachineType pe_machine(const fs::path& exe) {
     std::ifstream file(exe, std::ios::binary);
@@ -50,7 +52,8 @@ fs::path shadow_path(const fs::path& exe) {
 
 bool renderer_name(const fs::path& name) {
     const auto matches = [&](const wchar_t* dll) { return _wcsicmp(name.c_str(), dll) == 0; };
-    return std::ranges::any_of(dxvk_names, matches) || matches(L"opengl32.dll") || matches(L"vulkan_lvp.dll");
+    return std::ranges::any_of(dxvk_names, matches) || std::ranges::any_of(dsoal_names, matches) ||
+           matches(L"opengl32.dll") || matches(L"vulkan_lvp.dll") || matches(L"alsoft.ini");
 }
 
 // Remove a shadow name without following it, including dangling file/directory links.
@@ -89,7 +92,6 @@ bool stage_junction(const fs::path& source, const fs::path& dest) {
     }
     const auto& path = source.native();
     const auto substitute = path.starts_with(L"\\\\") ? L"\\??\\UNC\\" + path.substr(2) : L"\\??\\" + path;
-    // Mount point payload: two byte offsets, two byte lengths, then both NUL-terminated names.
     struct Header {
         DWORD tag;
         WORD data_length, reserved;
@@ -118,13 +120,36 @@ bool stage_junction(const fs::path& source, const fs::path& dest) {
     return false;
 }
 
+bool write_alsoft_ini(const fs::path& ini_path, const std::wstring& pipe_name) {
+    std::string utf8_pipe;
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, pipe_name.data(), static_cast<int>(pipe_name.size()),
+                                           nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return false;
+    utf8_pipe.resize(static_cast<std::size_t>(needed));
+    WideCharToMultiByte(CP_UTF8, 0, pipe_name.data(), static_cast<int>(pipe_name.size()),
+                        utf8_pipe.data(), needed, nullptr, nullptr);
+
+    std::ofstream out(ini_path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out << "[general]\n"
+        << "drivers=wave\n"
+        << "frequency=44100\n"
+        << "channels=stereo\n"
+        << "sample-type=int16\n"
+        << "period_size=256\n"
+        << "periods=3\n"
+        << "[wave]\n"
+        << "file=" << utf8_pipe << "\n";
+    return out.good();
+}
+
 struct EnvLess {
     bool operator()(const std::wstring& left, const std::wstring& right) const {
         return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_LESS_THAN;
     }
 };
 
-std::vector<wchar_t> environment(const fs::path& icd, MachineType machine) {
+std::vector<wchar_t> environment(const fs::path& icd, const fs::path& alsoft_ini, MachineType machine) {
     std::map<std::wstring, std::wstring, EnvLess> variables;
     auto* inherited = GetEnvironmentStringsW();
     if (!inherited) return {};
@@ -148,6 +173,9 @@ std::vector<wchar_t> environment(const fs::path& icd, MachineType machine) {
     variables[L"DXVK_LOG_LEVEL"] = L"none";
     variables[L"DXVK_STATE_CACHE"] = L"0";
     variables[L"GALLIUM_DRIVER"] = L"llvmpipe";
+    variables[L"ALSOFT_CONF"] = alsoft_ini.native();
+    variables[L"ALSOFT_LOGLEVEL"] = L"0";
+    variables[L"DSOAL_LOGLEVEL"] = L"0";
     std::vector<wchar_t> block;
     for (const auto& [key, value] : variables) {
         block.insert(block.end(), key.begin(), key.end());
@@ -157,21 +185,10 @@ std::vector<wchar_t> environment(const fs::path& icd, MachineType machine) {
     block.push_back(0);
     return block;
 }
-
-bool kernel_ready(DWORD pid) {
-    UniqueHandle modules(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid));
-    MODULEENTRY32W entry{.dwSize = sizeof(MODULEENTRY32W)};
-    if (modules.valid() && Module32FirstW(modules.get(), &entry)) {
-        do {
-            if (!_wcsicmp(entry.szModule, L"kernel32.dll")) return true;
-        } while (Module32NextW(modules.get(), &entry));
-    }
-    return false;
-}
 } // namespace
 
 LaunchResult launch_with_software_renderer(const fs::path& exe_path, const fs::path& controller_dir,
-                                         std::stop_token stop) try {
+                                           std::stop_token stop) try {
     const auto exe = fs::canonical(exe_path);
     const auto machine = pe_machine(exe);
     if (machine == MachineType::unknown) return {.error = ErrorCode::architecture_unsupported};
@@ -179,9 +196,11 @@ LaunchResult launch_with_software_renderer(const fs::path& exe_path, const fs::p
     const auto runtime = fs::absolute(controller_dir) / L"runtime";
     const auto dxvk = runtime / L"dxvk" / arch;
     const auto mesa = runtime / L"mesa" / arch;
+    const auto dsoal = runtime / L"dsoal" / arch;
     const auto icd = mesa / (machine == MachineType::x86 ? L"lvp_icd.i686.json" : L"lvp_icd.x86_64.json");
     if (!fs::is_regular_file(dxvk / L"d3d9.dll") || !fs::is_regular_file(mesa / L"vulkan_lvp.dll") ||
-        !fs::is_regular_file(icd)) return {.error = ErrorCode::runtime_missing};
+        !fs::is_regular_file(icd) || !fs::is_regular_file(dsoal / L"dsound.dll") ||
+        !fs::is_regular_file(dsoal / L"dsoal-aldrv.dll")) return {.error = ErrorCode::runtime_missing};
 
     const auto game = exe.parent_path();
     const auto shadow = shadow_path(exe);
@@ -198,6 +217,9 @@ LaunchResult launch_with_software_renderer(const fs::path& exe_path, const fs::p
         if (fs::is_regular_file(src) ? !stage_file(src, dst, false) :
                                       !unlink_entry(dst, GetFileAttributesW(dst.c_str())))
             return {.error = ErrorCode::launch_failed};
+    }
+    for (const auto dll : dsoal_names) {
+        if (!stage_file(dsoal / dll, shadow / dll, false)) return {.error = ErrorCode::launch_failed};
     }
     const auto gl = mesa / L"opengl32.dll";
     const auto dst_gl = shadow / gl.filename();
@@ -217,27 +239,28 @@ LaunchResult launch_with_software_renderer(const fs::path& exe_path, const fs::p
         }
     }
 
-    auto env = environment(icd, machine);
+    const auto pipe_name = L"\\\\.\\pipe\\TimeTransle.Audio." + std::to_wstring(GetCurrentProcessId()) +
+                           L"." + std::to_wstring(++next_audio_pipe);
+    const auto alsoft_ini = shadow / L"alsoft.ini";
+    if (!write_alsoft_ini(alsoft_ini, pipe_name)) return {.error = ErrorCode::launch_failed};
+
+    auto env = environment(icd, alsoft_ini, machine);
     if (env.empty()) return {.error = ErrorCode::launch_failed};
     const auto staged_exe = shadow / exe.filename();
     auto args = L"\"" + staged_exe.native() + L"\"";
     STARTUPINFOW startup{.cb = sizeof(STARTUPINFOW)};
     PROCESS_INFORMATION info{};
     if (stop.stop_requested()) return {.error = ErrorCode::launch_failed};
-    if (!CreateProcessW(staged_exe.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_UNICODE_ENVIRONMENT,
+    if (!CreateProcessW(staged_exe.c_str(), args.data(), nullptr, nullptr, FALSE,
+                        CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
                         env.data(), game.c_str(), &startup, &info)) return {.error = ErrorCode::launch_failed};
     UniqueHandle process(info.hProcess), thread(info.hThread);
-    const auto start = GetTickCount64();
-    while (GetTickCount64() - start < 5000 && WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT) {
-        if (kernel_ready(info.dwProcessId) || GetTickCount64() - start >= 800) {
-            auto target = query_process(info.dwProcessId);
-            if (target && WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT)
-                return {ErrorCode::ok, std::move(target)};
-            break;
-        }
-        WaitForSingleObject(process.get(), 50);
+    auto target = query_process(info.dwProcessId);
+    if (!target || stop.stop_requested()) {
+        TerminateProcess(process.get(), 1);
+        return {.error = ErrorCode::launch_failed};
     }
-    return {.error = ErrorCode::launch_failed};
+    return {ErrorCode::ok, std::move(target), std::move(thread), info.dwThreadId, pipe_name};
 } catch (const fs::filesystem_error&) {
     return {.error = ErrorCode::launch_failed};
 }

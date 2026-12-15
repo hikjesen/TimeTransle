@@ -1,10 +1,12 @@
 #include "savestate_hooks.hpp"
+#include "module_imports.hpp"
 #include "timetransle/hook/unity_adapter.hpp"
 #include "timetransle/shared/virtual_clock.hpp"
 #include "timetransle/shared/win_handle.hpp"
 
 #include <MinHook.h>
 #include <mmsystem.h>
+#include <winternl.h>
 
 #include <algorithm>
 #include <atomic>
@@ -25,10 +27,17 @@ decltype(&timeGetTime) original_time_get_time{};
 decltype(&GetSystemTimeAsFileTime) original_file_time{}, original_precise_time{};
 decltype(&Sleep) original_sleep{};
 decltype(&SleepEx) original_sleep_ex{};
+using LdrLoadDllFn = NTSTATUS (NTAPI*)(PWCHAR, PULONG, PUNICODE_STRING, PHANDLE);
+LdrLoadDllFn original_ldr_load_dll{};
 UnityTimeGetter original_get_ts{}, original_get_dt{};
 UnityTimeSetter original_set_ts{};
 UnityAdapter unity;
 std::optional<VirtualClock> clock_storage;
+std::optional<VirtualClock> audio_clock_storage;
+SRWLOCK audio_clock_lock = SRWLOCK_INIT;
+bool audio_user_paused = false;
+bool audio_barrier_frozen = false;
+std::atomic<bool> audio_restoring{};
 std::atomic<VirtualClock*> clock_ptr{};
 std::uint64_t frequency{};
 std::atomic<bool> sleep_scaling_enabled{}, ipc_active{};
@@ -39,6 +48,97 @@ std::int64_t real_qpc(void*) noexcept {
     LARGE_INTEGER counter{};
     original_qpc(&counter);
     return counter.QuadPart;
+}
+
+void restore_audio_locked() noexcept {
+    // Another mixer reader must not pass between clearing the flag and updating the anchor.
+    audio_restoring.store(true);
+    std::int64_t qpc{};
+    if (savestate::consume_pending_audio_restore(qpc)) audio_clock_storage->restore_virtual_qpc(qpc);
+    audio_restoring.store(false);
+}
+
+std::int64_t read_audio_qpc() noexcept {
+    if (savestate::has_pending_audio_restore() || audio_restoring.load()) {
+        AcquireSRWLockExclusive(&audio_clock_lock);
+        restore_audio_locked();
+        ReleaseSRWLockExclusive(&audio_clock_lock);
+    }
+    return audio_clock_storage->read_qpc();
+}
+
+void set_audio_barrier_frozen(bool frozen) noexcept {
+    AcquireSRWLockExclusive(&audio_clock_lock);
+    if (!frozen) restore_audio_locked();
+    audio_barrier_frozen = frozen;
+    audio_clock_storage->set_paused(audio_user_paused || audio_barrier_frozen);
+    ReleaseSRWLockExclusive(&audio_clock_lock);
+}
+
+extern "C" long long __cdecl audio_perf_counter() noexcept {
+    return read_audio_qpc();
+}
+
+BOOL WINAPI audio_qpc(LARGE_INTEGER* value) {
+    if (!value) return original_qpc(value);
+    value->QuadPart = read_audio_qpc();
+    return TRUE;
+}
+
+DWORD sleep_chunk(DWORD ms, BOOL alertable) {
+    savestate::maybe_park_if_requested();
+    const DWORD result = original_sleep_ex(ms, alertable);
+    savestate::maybe_park_if_requested();
+    return result;
+}
+
+DWORD WINAPI audio_sleep_ex(DWORD ms, BOOL alertable) {
+    if (!savestate::is_rollback_thread()) return original_sleep_ex(ms, alertable);
+    do {
+        const DWORD slice = std::min(ms, 16UL);
+        const DWORD result = sleep_chunk(slice, alertable);
+        if (result == WAIT_IO_COMPLETION) return result;
+        if (ms != INFINITE) ms -= slice;
+    } while (ms);
+    return 0;
+}
+
+void WINAPI audio_sleep(DWORD ms) {
+    if (savestate::is_enabled()) audio_sleep_ex(ms, FALSE);
+    else original_sleep(ms);
+}
+
+void patch_audio_modules() {
+    // Also check dependencies loaded implicitly. Hold a reference only for the IAT walk.
+    for (const auto name : {L"dsound.dll", L"dsoal-aldrv.dll"}) {
+        HMODULE module{};
+        if (!GetModuleHandleExW(0, name, &module)) continue;
+        if (is_non_windows_module(module)) {
+            static SRWLOCK patch_lock = SRWLOCK_INIT;
+            AcquireSRWLockExclusive(&patch_lock);
+            patch_imports(module, "MSVCP140.dll", {{"_Query_perf_counter", audio_perf_counter}});
+            patch_imports(module, "KERNEL32.dll", {
+                {"QueryPerformanceCounter", audio_qpc},
+                {"Sleep", audio_sleep},
+                {"SleepEx", audio_sleep_ex},
+                {"GetSystemTimeAsFileTime", original_file_time},
+                {"GetSystemTimePreciseAsFileTime", original_precise_time},
+            });
+            ReleaseSRWLockExclusive(&patch_lock);
+        }
+        FreeLibrary(module);
+    }
+}
+
+NTSTATUS NTAPI hooked_ldr_load_dll(PWCHAR path, PULONG flags, PUNICODE_STRING name, PHANDLE handle) {
+    const NTSTATUS status = original_ldr_load_dll(path, flags, name, handle);
+    if (status >= 0) {
+        const auto error = GetLastError();
+        patch_audio_modules();
+        if (savestate::is_enabled()) savestate::on_dll_loaded();
+        SetLastError(error);
+    }
+    return status;
 }
 
 VirtualClock* win32_clock() noexcept {
@@ -87,6 +187,7 @@ DWORD scaled_sleep(VirtualClock& clock, DWORD ms, BOOL alertable) {
     // read_qpc integrates the original QPC at each speed transition, including mid-chunk changes.
     const auto initial_epoch = clock.state().step_epoch;
     const auto start = clock.read_qpc();
+    const bool cooperative = savestate::is_rollback_thread();
     while (sleep_scaling_enabled.load(std::memory_order_relaxed) && ipc_active.load()) {
         const auto state = clock.state();
         if (state.step_epoch != initial_epoch) break;
@@ -96,8 +197,9 @@ DWORD scaled_sleep(VirtualClock& clock, DWORD ms, BOOL alertable) {
         if (remaining <= 0) break;
         const double real_wait = remaining / state.speed;
         const DWORD chunk = state.paused ? 10U
-            : (real_wait < 0.5 ? 0U : static_cast<DWORD>(std::clamp(std::ceil(real_wait), 1.0, 25.0)));
-        if (original_sleep_ex(chunk, alertable) == WAIT_IO_COMPLETION) return WAIT_IO_COMPLETION;
+            : (real_wait < 0.5 ? 0U : static_cast<DWORD>(std::clamp(std::ceil(real_wait), 1.0, cooperative ? 16.0 : 25.0)));
+        const DWORD result = cooperative ? sleep_chunk(chunk, alertable) : original_sleep_ex(chunk, alertable);
+        if (result == WAIT_IO_COMPLETION) return result;
         if (chunk == 0U) break;
     }
     return 0;
@@ -107,13 +209,13 @@ void WINAPI hooked_sleep(DWORD ms) {
     if (auto* clock = sleep_clock(ms)) {
         scaled_sleep(*clock, ms, FALSE);
     } else {
-        original_sleep(ms);
+        audio_sleep(ms);
     }
 }
 
 DWORD WINAPI hooked_sleep_ex(DWORD ms, BOOL alertable) {
     auto* clock = sleep_clock(ms);
-    return clock ? scaled_sleep(*clock, ms, alertable) : original_sleep_ex(ms, alertable);
+    return clock ? scaled_sleep(*clock, ms, alertable) : audio_sleep_ex(ms, alertable);
 }
 
 float __cdecl hooked_get_ts() {
@@ -199,14 +301,20 @@ bool install_hooks() {
             hook(kernel_proc("GetSystemTimeAsFileTime"), hooked_file_time, original_file_time),
             hook(kernel_proc("Sleep"), hooked_sleep, original_sleep),
             hook(kernel_proc("SleepEx"), hooked_sleep_ex, original_sleep_ex),
+            hook(std::bit_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrLoadDll")),
+                 hooked_ldr_load_dll, original_ldr_load_dll),
             hook(kernel_proc("GetSystemTimePreciseAsFileTime"), hooked_precise_time, original_precise_time)
         };
         const std::span all(hooks);
         if (!prepare(all.first(all.size() - (all.back().target == nullptr ? 1U : 0U)))) return false;
         clock_storage.emplace(origins, real_qpc);
+        AcquireSRWLockExclusive(&audio_clock_lock);
+        audio_clock_storage.emplace(origins, real_qpc);
+        ReleaseSRWLockExclusive(&audio_clock_lock);
     }
     // Retain prepared trampolines on a partial apply so a later attach can retry.
     if (MH_ApplyQueued() != MH_OK) return false;
+    patch_audio_modules();
     install_unity();
     clock_ptr.store(&*clock_storage);
     return true;
@@ -215,6 +323,11 @@ bool install_hooks() {
 void reset_clock_session() {
     sleep_scaling_enabled.store(false);
     clock_storage->reset();
+    AcquireSRWLockExclusive(&audio_clock_lock);
+    audio_user_paused = false;
+    audio_barrier_frozen = false;
+    audio_clock_storage->reset();
+    ReleaseSRWLockExclusive(&audio_clock_lock);
     unity.reset_to_normal(clock_storage->state().revision);
 }
 
@@ -230,10 +343,13 @@ StatusPacket execute(const CommandPacket& cmd) {
         switch (cmd.op) {
             case CommandOp::get_status: break;
             case CommandOp::enable_savestate:
-                ok = savestate::enable(original_sleep);
+                ok = savestate::enable(original_sleep, original_tick64, set_audio_barrier_frozen);
                 break;
             case CommandOp::restore_virtual_qpc:
                 ok = clock.restore_virtual_qpc(cmd.int_value);
+                AcquireSRWLockExclusive(&audio_clock_lock);
+                restore_audio_locked();
+                ReleaseSRWLockExclusive(&audio_clock_lock);
                 break;
             case CommandOp::set_speed:
             case CommandOp::set_paused: {
@@ -241,6 +357,12 @@ StatusPacket execute(const CommandPacket& cmd) {
                      (cmd.flag <= 1 && clock.set_paused(cmd.flag != 0));
                 if (ok) {
                     const auto state = clock.state();
+                    if (cmd.op == CommandOp::set_paused) {
+                        AcquireSRWLockExclusive(&audio_clock_lock);
+                        audio_user_paused = state.paused;
+                        audio_clock_storage->set_paused(audio_user_paused || audio_barrier_frozen);
+                        ReleaseSRWLockExclusive(&audio_clock_lock);
+                    }
                     unity.queue_state(state.speed, state.paused, state.revision);
                 }
                 break;
@@ -272,12 +394,12 @@ StatusPacket execute(const CommandPacket& cmd) {
     status.sleep_scaling = sleep_scaling_enabled.load();
     status.revision = state.revision;
     status.virtual_qpc = clock.read_qpc();
+    status.audio_virtual_qpc = read_audio_qpc();
     status.cs_list_rva = savestate::cs_list_rva();
-    status.cs_debug_slist_rva = savestate::cs_debug_slist_rva();
-    status.sys_heap_base = savestate::sys_heap_base();
-    status.sys_heap_size = savestate::sys_heap_size();
     status.savestate_enabled = savestate::is_enabled() ? 1U : 0U;
     status.savestate_ready = savestate::is_ready() ? 1U : 0U;
+    status.health_flags = savestate::health_flags();
+    status.sys_heap_peak_bytes = savestate::sys_heap_peak_bytes();
     unity.fill_status(status);
     return status;
 }

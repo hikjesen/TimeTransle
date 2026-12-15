@@ -7,6 +7,10 @@
 | Microsoft.Web.WebView2 | 1.0.3856.49 | Microsoft WebView2 SDK license |
 | DXVK | 2.7.1 | zlib |
 | Mesa3D (Lavapipe / llvmpipe) | 26.3.1 | MIT |
+| DSOAL | r699 | LGPL-2.1-or-later |
+| OpenAL Soft | 1.25.2 | LGPL-2.1-or-later |
+| miniaudio | 0.11.25 | MIT-0 / Public Domain |
+| bcdec | 0.985 | MIT / The Unlicense |
 | React | 19.2.8 | MIT |
 | React DOM | 19.2.8 | MIT |
 | @base-ui/react | 1.6.0 | MIT |

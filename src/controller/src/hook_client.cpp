@@ -1,9 +1,12 @@
 #include "hook_client.hpp"
 #include "timetransle/shared/injector_core.hpp"
+#include "timetransle/shared/log.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <format>
+#include <new>
 #include <sddl.h>
 
 namespace timetransle::controller {
@@ -89,41 +92,90 @@ ErrorCode start_companion(const ProcessInfo& target, const std::filesystem::path
     DWORD code{};
     return GetExitCodeProcess(process.get(), &code) ? static_cast<ErrorCode>(code) : ErrorCode::internal_error;
 }
+
+void terminate_suspended_process(const std::uint32_t pid, UniqueHandle& main_thread) {
+    if (!main_thread.valid()) return;
+    UniqueHandle process(OpenProcess(PROCESS_TERMINATE, FALSE, pid));
+    if (process.valid()) TerminateProcess(process.get(), 1);
+    main_thread.reset();
+}
+
+struct RunCleanup {
+    AudioSink& audio_sink;
+    LaunchContext& launch_context;
+    std::uint32_t pid;
+
+    ~RunCleanup() {
+        terminate_suspended_process(pid, launch_context.main_thread);
+        audio_sink.stop();
+    }
+};
 }
 
 HookClient::~HookClient() { stop(false); }
 
 void HookClient::start(ProcessInfo target, std::filesystem::path directory, bool sleep_scaling,
-                       bool enable_savestate, Listener listener, SavestateListener savestate_listener) {
+                       bool enable_savestate, Listener listener, SavestateListener savestate_listener,
+                       LaunchContext launch_context) {
     stop(true);
     cancel_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     stopping_ = false;
+    {
+        std::lock_guard lock(mutex_);
+        target_pid_ = target.pid;
+    }
     worker_ = std::thread([this, target = std::move(target), directory = std::move(directory),
                            sleep_scaling, enable_savestate, listener = std::move(listener),
-                           savestate_listener = std::move(savestate_listener)] {
-        const auto error = run(target, directory, sleep_scaling, enable_savestate, listener, savestate_listener);
+                           savestate_listener = std::move(savestate_listener),
+                           launch_context = std::move(launch_context)]() mutable {
+        const auto error = run(target, directory, sleep_scaling, enable_savestate,
+                               std::move(launch_context), listener, savestate_listener);
         snapshot_engine_.clear();
         std::lock_guard lock(mutex_);
         connected_ = false;
+        target_pid_ = 0;
         if (!stopping_ && error != ErrorCode::ok) listener(StatusPacket{.error = error});
     });
 }
 
 void HookClient::submit(CommandPacket command) { enqueue(command); }
-void HookClient::save_slot(std::size_t slot) { enqueue(SlotCommand{SlotOp::save, slot}); }
-void HookClient::load_slot(std::size_t slot) { enqueue(SlotCommand{SlotOp::load, slot}); }
-void HookClient::clear_slot(std::size_t slot) { enqueue(SlotCommand{SlotOp::clear, slot}); }
+bool HookClient::save_slot(std::size_t slot) { return enqueue(SlotCommand{SlotOp::save, slot}); }
+bool HookClient::load_slot(std::size_t slot) { return enqueue(SlotCommand{SlotOp::load, slot}); }
+bool HookClient::clear_slot(std::size_t slot) { return enqueue(SlotCommand{SlotOp::clear, slot}); }
 
-void HookClient::enqueue(Work work) {
+bool HookClient::enqueue(Work work) {
     std::lock_guard lock(mutex_);
-    if (!connected_ || stopping_) return;
+    if (!connected_ || stopping_) return false;
     const auto* command = std::get_if<CommandPacket>(&work);
     const auto* last = commands_.empty() ? nullptr : std::get_if<CommandPacket>(&commands_.back());
     if (command && last && command->op == CommandOp::set_speed && last->op == command->op)
         commands_.back() = work;
-    else
+    else if (const auto* slot = std::get_if<SlotCommand>(&work);
+             slot && (slot->op == SlotOp::save || slot->op == SlotOp::load)) {
+        const auto pending = std::find_if(commands_.rbegin(), commands_.rend(), [slot](const Work& queued) {
+            const auto* queued_slot = std::get_if<SlotCommand>(&queued);
+            return queued_slot && queued_slot->op == slot->op;
+        });
+        if (pending == commands_.rend()) commands_.push_back(work);
+        else *pending = work;
+    } else {
         commands_.push_back(work);
+    }
     changed_.notify_one();
+    return true;
+}
+
+void HookClient::terminate_target() {
+    std::uint32_t pid{};
+    {
+        std::lock_guard lock(mutex_);
+        pid = target_pid_;
+    }
+    if (pid) {
+        UniqueHandle process(OpenProcess(PROCESS_TERMINATE, FALSE, pid));
+        if (process.valid()) TerminateProcess(process.get(), 1);
+    }
+    stop(false);
 }
 
 void HookClient::stop(bool graceful) {
@@ -132,7 +184,8 @@ void HookClient::stop(bool graceful) {
         std::lock_guard lock(mutex_);
         stopping_ = true;
         commands_.clear();
-        if (graceful && connected_) commands_.push_back(CommandPacket{.op = CommandOp::shutdown});
+        if (graceful && connected_ && !snapshot_engine_.has_commit_failure())
+            commands_.push_back(CommandPacket{.op = CommandOp::shutdown});
         else SetEvent(cancel_.get());
     }
     changed_.notify_one();
@@ -141,10 +194,16 @@ void HookClient::stop(bool graceful) {
 }
 
 ErrorCode HookClient::run(const ProcessInfo& target, const std::filesystem::path& directory,
-                          bool sleep_scaling, bool enable_savestate, const Listener& listener,
+                          bool sleep_scaling, bool enable_savestate, LaunchContext launch_context,
+                          const Listener& listener,
                           const SavestateListener& savestate_listener) {
+    RunCleanup cleanup{audio_sink_, launch_context, target.pid};
     const auto safety = inspect_target_safety(target.pid, target.creation_time);
     if (safety != ErrorCode::ok) return safety;
+    if (!launch_context.audio_pipe_name.empty() && !audio_sink_.start(launch_context.audio_pipe_name))
+        return ErrorCode::internal_error;
+    if (enable_savestate && !snapshot_engine_.attach_session(target.pid, launch_context.main_tid))
+        return ErrorCode::savestate_unavailable;
 
     const auto name = L"\\\\.\\pipe\\TimeTransle." + std::to_wstring(GetCurrentProcessId()) +
                       L"." + std::to_wstring(++next_pipe);
@@ -158,13 +217,6 @@ ErrorCode HookClient::run(const ProcessInfo& target, const std::filesystem::path
     if (result != ErrorCode::ok) return result;
     ULONG peer{};
     if (!GetNamedPipeClientProcessId(pipe.get(), &peer) || peer != target.pid) return ErrorCode::access_denied;
-    if (enable_savestate && !snapshot_engine_.attach_session(target.pid)) return ErrorCode::savestate_unavailable;
-    {
-        std::lock_guard lock(mutex_);
-        if (stopping_) return ErrorCode::ok;
-        connected_ = true;
-        if (sleep_scaling) commands_.push_back(CommandPacket{.op = CommandOp::set_sleep_scaling, .flag = 1});
-    }
 
     StatusPacket status{};
     const auto exchange = [&](CommandPacket command) {
@@ -174,77 +226,149 @@ ErrorCode HookClient::run(const ProcessInfo& target, const std::filesystem::path
         if (error == ErrorCode::ok && status.magic != ipc_magic) return ErrorCode::pipe_disconnected;
         return error;
     };
+    result = exchange({.op = enable_savestate ? CommandOp::enable_savestate : CommandOp::get_status});
+    if (result != ErrorCode::ok) return result;
+    if (status.error != ErrorCode::ok) return status.error;
+    {
+        std::lock_guard lock(mutex_);
+        if (stopping_) return ErrorCode::ok;
+    }
+    if (launch_context.main_thread.valid()) {
+        if (ResumeThread(launch_context.main_thread.get()) == static_cast<DWORD>(-1))
+            return ErrorCode::internal_error;
+        launch_context.main_thread.reset();
+    }
+    {
+        std::lock_guard lock(mutex_);
+        if (stopping_) return ErrorCode::ok;
+        connected_ = true;
+        if (sleep_scaling) commands_.push_back(CommandPacket{.op = CommandOp::set_sleep_scaling, .flag = 1});
+    }
+    audio_sink_.set_paused(status.paused != 0);
+    listener(status);
+
     const auto operate = [&](SlotCommand command) {
         const auto [op, slot] = command;
-        SavestateSnapshotView view{.slots = snapshot_engine_.slot_info()};
+        SavestateSnapshotView view{.slots = snapshot_engine_.slot_info(),
+                                   .health_flags = snapshot_engine_.health_flags(),
+                                   .commit_failed = snapshot_engine_.has_commit_failure()};
         if (op == SlotOp::clear) {
-            if (!snapshot_engine_.clear_slot(slot)) view.error = ErrorCode::savestate_failed;
+            if (!snapshot_engine_.clear_slot(slot)) {
+                view.error = ErrorCode::savestate_failed;
+                view.error_detail = "clear_slot failed";
+            }
         } else {
             view.busy = true;
             savestate_listener(view);
             SnapshotEngine::OperationResult res{};
-            if (status.savestate_ready && snapshot_engine_.park_barrier()) {
+            const bool recovering = op == SlotOp::load && view.commit_failed;
+            const bool barrier_parked = !view.commit_failed && status.savestate_ready &&
+                                        snapshot_engine_.park_barrier(res.detail);
+            if (recovering || barrier_parked) {
                 try {
                     if (op == SlotOp::save) {
                         result = exchange({.op = CommandOp::get_status});
-                        if (result == ErrorCode::ok && status.error == ErrorCode::ok && status.savestate_ready)
-                            res = snapshot_engine_.save(slot, status.virtual_qpc, status.cs_list_rva,
-                                                        status.cs_debug_slist_rva, status.sys_heap_base, status.sys_heap_size);
+                        if (result != ErrorCode::ok || status.error != ErrorCode::ok) {
+                            res.error = result != ErrorCode::ok ? result : status.error;
+                            res.detail = "IPC get_status failed";
+                        } else if (!status.savestate_ready) {
+                            res.error = ErrorCode::savestate_unavailable;
+                            res.detail = "savestate not ready after park_barrier";
+                        } else {
+                            res = snapshot_engine_.save(slot, status.virtual_qpc, status.audio_virtual_qpc,
+                                                        status.cs_list_rva);
+                        }
                     } else {
                         res = snapshot_engine_.load(slot);
                         if (res.ok) {
+                            // Only IPC may advance the clocks before release_barrier unblocks the mixer.
+                            audio_sink_.flush();
                             result = exchange({.op = CommandOp::restore_virtual_qpc, .int_value = res.saved_virtual_qpc});
                             res.ok = result == ErrorCode::ok && status.error == ErrorCode::ok;
+                            if (!res.ok) {
+                                res.error = result != ErrorCode::ok ? result : status.error;
+                                res.detail = "IPC restore_virtual_qpc failed";
+                            }
                         }
                     }
                 } catch (const std::bad_alloc&) {
                     res.ok = false;
+                    res.error = ErrorCode::savestate_failed;
+                    res.detail = "snapshot allocation failed";
                 }
+            } else if (view.commit_failed) {
+                res.error = ErrorCode::savestate_commit_failed;
+                res.detail = "load another slot or terminate the target";
+            } else {
+                res.error = status.savestate_ready ? ErrorCode::savestate_busy : ErrorCode::savestate_unavailable;
+                if (!status.savestate_ready) res.detail = "savestate not ready";
             }
-            snapshot_engine_.release_barrier();
+            if ((barrier_parked || recovering) && !snapshot_engine_.has_commit_failure())
+                snapshot_engine_.release_barrier();
             view.busy = false;
-            if (!res.ok) view.error = ErrorCode::savestate_failed;
+            if (!res.ok) {
+                view.error = res.error == ErrorCode::ok ? ErrorCode::savestate_failed : res.error;
+                view.error_detail = res.detail;
+            }
             else if (op == SlotOp::save)
                 view.notice = std::format("槽位 {} 已存档 · {:.1f} MB ({:.0f} ms)", slot + 1, res.size_mb, res.duration_ms);
             else view.notice = std::format("槽位 {} 读档完成 ({:.0f} ms)", slot + 1, res.duration_ms);
         }
         view.slots = snapshot_engine_.slot_info();
+        view.health_flags = snapshot_engine_.health_flags();
+        view.commit_failed = snapshot_engine_.has_commit_failure();
+        if (view.error != ErrorCode::ok) {
+            const auto operation = op == SlotOp::save ? "save" : op == SlotOp::load ? "load" : "clear";
+            log_line("savestate", std::format("operate failed pid={} op={} slot={} error={} detail={} health_flags={:#x}",
+                     target.pid, operation, slot + 1, to_string(view.error), view.error_detail, view.health_flags));
+        }
         savestate_listener(std::move(view));
     };
 
-    Work work = CommandPacket{.op = enable_savestate ? CommandOp::enable_savestate : CommandOp::get_status};
     std::chrono::steady_clock::time_point pending_since{};
+    Work work;
+    bool has_work = false;
     for (;;) {
-        const auto* command = std::get_if<CommandPacket>(&work);
-        if (command) {
-            result = exchange(*command);
-            if (result != ErrorCode::ok) return result;
-            if (command->op == CommandOp::shutdown) return ErrorCode::ok;
-            if (status.error == ErrorCode::ok) listener(status);
-            else if (status.error != ErrorCode::invalid_argument) return status.error;
-        } else {
-            operate(std::get<SlotCommand>(work));
-            if (result != ErrorCode::ok) return result;
+        const auto* command = has_work ? std::get_if<CommandPacket>(&work) : nullptr;
+        if (has_work) {
+            if (command) {
+                result = exchange(*command);
+                if (result != ErrorCode::ok) return result;
+                if (command->op == CommandOp::shutdown) return ErrorCode::ok;
+                if (status.error == ErrorCode::ok) {
+                    audio_sink_.set_paused(status.paused != 0);
+                    listener(status);
+                } else if (status.error != ErrorCode::invalid_argument) return status.error;
+            } else {
+                operate(std::get<SlotCommand>(work));
+                if (result != ErrorCode::ok) return result;
+            }
         }
 
         std::unique_lock lock(mutex_);
         auto ready = [this] { return stopping_ || !commands_.empty(); };
+        bool timed_out = false;
         if (status.savestate_enabled && !status.savestate_ready) {
-            changed_.wait_for(lock, 250ms, ready);
+            timed_out = !changed_.wait_for(lock, 250ms, ready);
         } else if (status.effect == EffectState::pending) {
             const auto now = std::chrono::steady_clock::now();
             if (pending_since == decltype(pending_since){} || (command && command->op != CommandOp::get_status))
                 pending_since = now;
-            changed_.wait_for(lock, now - pending_since < 2s ? 20ms : 250ms, ready);
+            timed_out = !changed_.wait_for(lock, now - pending_since < 2s ? 20ms : 250ms, ready);
         } else {
             pending_since = {};
             changed_.wait(lock, ready);
         }
-        work = CommandPacket{};
         if (!commands_.empty()) {
             work = commands_.front();
             commands_.pop_front();
+            has_work = true;
         } else if (stopping_) return ErrorCode::ok;
+        else if (timed_out) {
+            work = CommandPacket{};
+            has_work = true;
+        }
+        else has_work = false;
     }
 }
 } // namespace timetransle::controller

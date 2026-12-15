@@ -77,7 +77,7 @@ describe('controller state', () => {
     const legacy = reduce(initial, status);
     expect(legacy).toMatchObject({
       savestateEnabled: false, savestateReady: false, savestateBusy: false, activeSlot: 0,
-      savestateNotice: null, savestateErrorText: null,
+      savestateNotice: null, savestateErrorText: null, savestateErrorDetail: null,
       slots: [0, 1, 2].map(index => ({ index, occupied: false, sizeMb: 0, lastMs: 0, savedAt: '' })),
     });
     const selected = reduce(legacy, { type: 'selectSlot', slot: 1 });
@@ -88,11 +88,40 @@ describe('controller state', () => {
     slots[2] = { index: 2, occupied: true, sizeMb: 24, lastMs: 80, savedAt: '12:34:56' };
     const saved = reduce(busy, { ...status, activeSlot: 2, slots, savestateBusy: false, savestateNotice: '已存档' });
     expect(saved).toMatchObject({ activeSlot: 2, slots, savestateBusy: false, savestateNotice: '已存档' });
-    const failed = reduce(saved, { ...status, savestateNotice: null, savestateError: 'SAVESTATE_FAILED' });
-    expect(failed).toMatchObject({ slots, savestateNotice: null, savestateErrorText: '存读档操作失败，目标状态保持不变。' });
-    expect(reduce(failed, status).savestateErrorText).toBe(failed.savestateErrorText);
+    const detail = 'ReadProcessMemory snapshot va=0x10000 bytes=4096 read=0 err=299';
+    const failed = reduce(saved, {
+      ...status, savestateNotice: null, savestateError: 'SAVESTATE_FAILED', savestateErrorDetail: detail,
+    });
+    expect(failed).toMatchObject({
+      slots, savestateNotice: null, savestateErrorText: '存读档操作失败，目标状态保持不变。', savestateErrorDetail: detail,
+    });
+    expect(reduce(failed, status)).toMatchObject({
+      savestateErrorText: failed.savestateErrorText, savestateErrorDetail: detail,
+    });
+    expect(reduce(failed, { ...status, savestateErrorDetail: null }).savestateErrorDetail).toBeNull();
+    const recovery = reduce(failed, {
+      ...status, savestateEnabled: true, savestateReady: false,
+      savestateHealthFlags: 5, savestateCommitFailed: true,
+    });
+    expect(recovery).toMatchObject({ savestateHealthFlags: 5, savestateCommitFailed: true });
     expect(reduce(failed, { ...status, savestateEnabled: false, savestateReady: false, savestateError: null }))
-      .toMatchObject({ savestateEnabled: false, savestateReady: false, savestateErrorText: null });
+      .toMatchObject({ savestateEnabled: false, savestateReady: false, savestateErrorText: null, savestateErrorDetail: null });
+  });
+
+  it('explains savestate safety and recovery errors', () => {
+    const messages = {
+      SAVESTATE_BUSY: '目标正忙（系统锁占用中），请稍后再按。',
+      SAVESTATE_VA_CONFLICT: '内存地址已被占用，已拒绝读档以保护当前进程。',
+      SAVESTATE_DIB_CHANGED: '窗口尺寸或全屏状态已变化，请恢复原状后再读档。',
+      SAVESTATE_SYS_HEAP_BREACHED: '系统堆隔离已耗尽，请重启游戏后再使用存读档。',
+      SAVESTATE_FOREIGN_AUDIO: '检测到系统音频组件加载，已禁用存读档以防闪退。',
+      SAVESTATE_MIDI_ACTIVE: '当前使用 MIDI 音频模式，请切换为 WAV 音频后再使用存读档。',
+      SAVESTATE_PIN_FULL: '内存锚定表已满，请清空不需要的槽位后重试。',
+      SAVESTATE_COMMIT_FAILED: '读档写入中断，目标已保持冻结；可尝试读取其他槽位或结束进程。',
+    };
+    for (const [error, message] of Object.entries(messages)) {
+      expect(reduce(initial, { ...status, savestateError: error }).savestateErrorText).toBe(message);
+    }
   });
 
   it('keeps the elevation target after cancellation and clears the notice on status', () => {

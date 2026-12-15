@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.28)
 
 project(
   TimeTransle
-  VERSION 0.3.0
+  VERSION 0.3.1
   DESCRIPTION "Local time virtualization for user-selected Windows desktop applications"
   LANGUAGES C CXX
 )

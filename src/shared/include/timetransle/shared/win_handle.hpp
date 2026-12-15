@@ -14,7 +14,8 @@ namespace timetransle {
 
 class UniqueHandle final {
 public:
-    explicit UniqueHandle(const HANDLE handle = nullptr) noexcept
+    UniqueHandle() noexcept = default;
+    explicit UniqueHandle(const HANDLE handle) noexcept
         : handle_(handle) {}
 
     ~UniqueHandle() { reset(); }

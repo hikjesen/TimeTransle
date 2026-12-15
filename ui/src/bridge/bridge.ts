@@ -59,7 +59,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
 };
 
 export type UiMessage =
-  | { type: 'init' | 'listProcesses' | 'detach' | 'step' | 'reset' | 'relaunchElevated' | 'openLogs' }
+  | { type: 'init' | 'listProcesses' | 'detach' | 'step' | 'reset' | 'relaunchElevated' | 'openLogs' | 'terminateTarget' }
   | { type: 'attach'; pid: number; creationTime: string }
   | { type: 'launchSoftware'; path?: string }
   | { type: 'selectSlot' | 'saveState' | 'loadState' | 'clearSlot'; slot: number }
@@ -93,6 +93,9 @@ export interface StatusMessage {
   slots?: SavestateSlotSummary[];
   savestateNotice?: string | null;
   savestateError?: string | null;
+  savestateErrorDetail?: string | null;
+  savestateHealthFlags?: number;
+  savestateCommitFailed?: boolean;
 }
 
 export type NativeMessage =

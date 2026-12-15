@@ -31,6 +31,7 @@ add_executable(
   WIN32
     resources/timetransle.rc
     src/app_window.cpp
+    src/audio_sink.cpp
     src/hook_client.cpp
     src/settings_store.cpp
     src/shortcut_manager.cpp
@@ -64,6 +65,7 @@ target_include_directories(
   timetransle_controller
   PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${PROJECT_SOURCE_DIR}/third_party/miniaudio"
 )
 
 timetransle_set_project_warnings(timetransle_controller)

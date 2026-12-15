@@ -1,5 +1,6 @@
 #include "snapshot_engine.hpp"
 #include "timetransle/shared/log.hpp"
+#include "timetransle/shared/savestate_shared.hpp"
 #include "timetransle/shared/win_handle.hpp"
 
 #include <psapi.h>
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <cwctype>
 #include <format>
+#include <iterator>
 #include <map>
 #include <set>
 #include <vector>
@@ -55,10 +57,22 @@ struct SavedRegion {
 
 struct SavedThread {
     DWORD tid{};
+    UniqueHandle handle;
     bool is_wow64{};
     WOW64_CONTEXT wow_ctx{};
     CONTEXT ctx64{};
     std::uintptr_t start_addr{};
+    std::uint32_t exception_list{};
+    std::uint32_t last_error{};
+    std::uint32_t last_status{};
+};
+
+struct DibSnapshot {
+    std::uint64_t hbitmap{};
+    std::uint64_t bits{};
+    std::uint64_t size{};
+    std::uint32_t kind{};
+    bool operator==(const DibSnapshot&) const = default;
 };
 
 struct Snapshot {
@@ -71,22 +85,16 @@ struct Snapshot {
     };
     std::vector<SavedFilePos> file_positions;
     std::int64_t virtual_qpc{};
+    std::int64_t audio_virtual_qpc{};
     std::uint64_t cs_list_rva{};
-    std::uint64_t cs_debug_slist_rva{};
-    std::uint64_t sys_heap_base{};
-    std::uint64_t sys_heap_size{};
     std::size_t bytes{};
     SnapshotEngine::SlotInfo info;
     bool target_is_wow64{};
-    std::set<DWORD> all_tids_at_save;
     std::map<std::uintptr_t, std::uintptr_t> cs_owner_at_save; // list entry -> critical section
     std::map<std::uintptr_t, std::size_t> priv_alloc_spans;
     std::vector<SavedRegion> regions;
     std::vector<SavedThread> threads;
-
-    bool in_sys_heap(std::uintptr_t address) const {
-        return address - sys_heap_base < sys_heap_size;
-    }
+    std::vector<DibSnapshot> dibs;
 };
 
 bool starts_with_icase(const std::wstring& s, const std::wstring& prefix) {
@@ -100,6 +108,10 @@ bool starts_with_icase(const std::wstring& s, const std::wstring& prefix) {
 std::wstring lower_str(std::wstring s) {
     for (auto& c : s) c = static_cast<wchar_t>(towlower(c));
     return s;
+}
+
+bool is_kernel_shared_va(std::uintptr_t address) noexcept {
+    return address >= 0x7ffe0000ULL && address < 0x7fff0000ULL;
 }
 
 bool is_writable_protect(DWORD p) {
@@ -132,6 +144,10 @@ std::vector<ModuleRange> enum_modules(HANDLE proc) {
     GetWindowsDirectoryW(winDir, MAX_PATH);
     std::wstring winPrefix(winDir);
     if (!winPrefix.empty() && winPrefix.back() != L'\\') winPrefix.push_back(L'\\');
+    wchar_t program_data[MAX_PATH]{};
+    const auto length = GetEnvironmentVariableW(L"ProgramData", program_data, MAX_PATH);
+    std::wstring data_prefix = length && length < MAX_PATH ? program_data : L"";
+    if (!data_prefix.empty() && data_prefix.back() != L'\\') data_prefix.push_back(L'\\');
 
     for (DWORD i = 0; i < count; ++i) {
         MODULEINFO mi{};
@@ -145,7 +161,7 @@ std::vector<ModuleRange> enum_modules(HANDLE proc) {
             auto slash = r.path.find_last_of(L"\\/");
             r.filename = lower_str(slash == std::wstring::npos ? r.path : r.path.substr(slash + 1));
             r.is_windows_sys = starts_with_icase(r.path, winPrefix) ||
-                               r.filename == L"timetranslehook32.dll" || r.filename == L"timetranslehook64.dll";
+                               (!data_prefix.empty() && starts_with_icase(r.path, data_prefix));
             result.push_back(std::move(r));
         }
     }
@@ -157,6 +173,90 @@ const ModuleRange* find_module(const std::vector<ModuleRange>& mods, std::uintpt
         if (addr >= m.base && addr < m.end) return &m;
     }
     return nullptr;
+}
+
+bool is_hook_module(const ModuleRange* module) {
+    return module && (module->filename == L"timetranslehook32.dll" ||
+                      module->filename == L"timetranslehook64.dll");
+}
+
+ThreadDomain classify_thread(const SavestateSharedState* shared, DWORD tid, HANDLE thread_handle,
+                             const std::vector<ModuleRange>& mods, NtQueryInformationThreadFn q_thr) {
+    const auto recorded = thread_domain_get(shared, tid);
+    if (recorded != ThreadDomain::unknown) return recorded;
+    if (shared && tid == shared->main_tid) return ThreadDomain::rollback;
+    std::uintptr_t start_addr{};
+    if (thread_handle && q_thr && q_thr(thread_handle, 9, &start_addr, sizeof(start_addr), nullptr) == 0) {
+        const auto* module = find_module(mods, start_addr);
+        if (is_hook_module(module)) return ThreadDomain::tool;
+        if (module && module->is_windows_sys) return ThreadDomain::system;
+    }
+    return ThreadDomain::rollback;
+}
+
+ThreadDomain classify_thread_id(const SavestateSharedState* shared, DWORD tid,
+                                const std::map<DWORD, HANDLE>& handles,
+                                const std::vector<ModuleRange>& mods, NtQueryInformationThreadFn q_thr) {
+    const auto found = handles.find(tid);
+    if (found != handles.end()) return classify_thread(shared, tid, found->second, mods, q_thr);
+    const auto recorded = thread_domain_get(shared, tid);
+    if (recorded != ThreadDomain::unknown) return recorded;
+    if (shared && tid == shared->main_tid) return ThreadDomain::rollback;
+    UniqueHandle thread(OpenThread(THREAD_QUERY_INFORMATION, FALSE, tid));
+    return classify_thread(shared, tid, thread.get(), mods, q_thr);
+}
+
+template<class T>
+bool read_remote(HANDLE proc, std::uintptr_t address, T& value) {
+    SIZE_T read{};
+    return ReadProcessMemory(proc, reinterpret_cast<const void*>(address), &value, sizeof(value), &read) &&
+           read == sizeof(value);
+}
+
+std::vector<DibSnapshot> capture_dibs(const SavestateSharedState* shared, bool include_deferred = false) {
+    std::vector<DibSnapshot> dibs;
+    if (!shared) return dibs;
+    for (const auto& entry : shared->dib_entries) {
+        const auto hbitmap = static_cast<std::uint64_t>(
+            _InterlockedCompareExchange64(const_cast<volatile LONG64*>(&entry.hbitmap), 0, 0));
+        if (!hbitmap) continue;
+        const LONG del = InterlockedCompareExchange(const_cast<volatile LONG*>(&entry.delete_state), 0, 0);
+        if (del == dib_delete_live || (include_deferred && del == dib_delete_deferred))
+            dibs.push_back({hbitmap, entry.bits, entry.size, entry.kind});
+    }
+    std::sort(dibs.begin(), dibs.end(), [](const DibSnapshot& a, const DibSnapshot& b) {
+        return a.hbitmap != b.hbitmap ? a.hbitmap < b.hbitmap : a.kind < b.kind;
+    });
+    return dibs;
+}
+
+bool all_saved_dibs_alive(const SavestateSharedState* shared, const std::vector<DibSnapshot>& saved) {
+    const auto available = capture_dibs(shared, true);
+    for (const auto& req : saved) {
+        const bool found = std::any_of(available.begin(), available.end(), [&](const DibSnapshot& cur) {
+            return cur == req;
+        });
+        if (!found) return false;
+    }
+    return true;
+}
+
+ErrorCode check_health_gate(const SavestateSharedState* shared) {
+    const auto flags = shared_get_health_flags(shared);
+    if (flags & health_alloc_track_overflow) return ErrorCode::savestate_failed;
+    if ((flags & health_foreign_audio_loaded) ||
+        ((flags & health_audioses_loaded) && !shared->dsoal_active)) return ErrorCode::savestate_foreign_audio;
+    if (flags & health_midi_active) return ErrorCode::savestate_midi_active;
+    return ErrorCode::ok;
+}
+
+std::string health_detail(const SavestateSharedState* shared) {
+    char module[512]{};
+    WideCharToMultiByte(CP_UTF8, 0, shared->health_diag_module, -1, module, sizeof(module), nullptr, nullptr);
+    return std::format("health_flags={:#x} dsoal_active={} health_diag flag={:#x} tid={} size={} module={}",
+                       shared_get_health_flags(shared), static_cast<LONG>(shared->dsoal_active),
+                       static_cast<LONG>(shared->health_diag_flag), static_cast<DWORD>(shared->health_diag_tid),
+                       shared->health_diag_size, module);
 }
 
 std::vector<DWORD> enum_tids(DWORD pid) {
@@ -185,8 +285,21 @@ struct LoadError {
     }
 };
 
+struct MemoryOwnership {
+    std::set<std::uintptr_t> os_bases; // Includes system and tool stacks.
+    std::set<std::uintptr_t> rollback_stacks;
+    std::set<std::uintptr_t> owned_private_bases;
+    std::map<DWORD, std::uintptr_t> target_tebs;
+    std::uintptr_t target_peb{};
+};
+
 struct SuspendedThreads {
     std::map<DWORD, HANDLE> handles;
+    MemoryOwnership memory;
+
+    SuspendedThreads() = default;
+    SuspendedThreads(const SuspendedThreads&) = delete;
+    SuspendedThreads& operator=(const SuspendedThreads&) = delete;
 
     bool suspend(DWORD pid, LoadError fail = {}) {
         for (;;) {
@@ -206,8 +319,11 @@ struct SuspendedThreads {
                 UniqueHandle thread(th);
                 auto handle = handles.emplace(tid, th).first;
                 if (SuspendThread(th) == static_cast<DWORD>(-1)) {
+                    const DWORD error = GetLastError();
                     handles.erase(handle);
-                    continue;  // Thread exited between OpenThread and SuspendThread
+                    DWORD exit_code{};
+                    if (GetExitCodeThread(th, &exit_code) && exit_code != STILL_ACTIVE) continue;
+                    return fail(error, "SuspendThread tid={}", tid);
                 }
                 static_cast<void>(thread.release());
                 added = true;
@@ -230,16 +346,15 @@ struct SuspendedThreads {
         handles.clear();
     }
 
+    void abandon() {
+        for (const auto& thread : handles) CloseHandle(thread.second);
+        handles.clear();
+    }
+
     ~SuspendedThreads() { resume(); }
 };
 
-struct OsMemory {
-    std::set<std::uintptr_t> alloc_bases;
-    std::map<DWORD, std::uintptr_t> target_tebs;
-    std::uintptr_t target_peb{};
-};
-
-bool collect_os_memory(HANDLE proc, const SuspendedThreads& threads, bool wow, OsMemory& os, LoadError fail = {}) {
+bool collect_os_memory(HANDLE proc, const SuspendedThreads& threads, bool wow, MemoryOwnership& memory, LoadError fail) {
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     auto q_proc = std::bit_cast<NtQueryInformationProcessFn>(GetProcAddress(ntdll, "NtQueryInformationProcess"));
     auto q_thr = std::bit_cast<NtQueryInformationThreadFn>(GetProcAddress(ntdll, "NtQueryInformationThread"));
@@ -248,7 +363,7 @@ bool collect_os_memory(HANDLE proc, const SuspendedThreads& threads, bool wow, O
         if (!VirtualQueryEx(proc, reinterpret_cast<void*>(address), &mbi, sizeof(mbi)))
             return on_error(GetLastError(), "VirtualQueryEx va={:#x}", address);
         if (!mbi.AllocationBase) return on_error(ERROR_INVALID_ADDRESS, "OS allocation va={:#x}", address);
-        os.alloc_bases.insert(reinterpret_cast<std::uintptr_t>(mbi.AllocationBase));
+        memory.os_bases.insert(reinterpret_cast<std::uintptr_t>(mbi.AllocationBase));
         return true;
     };
 
@@ -256,50 +371,88 @@ bool collect_os_memory(HANDLE proc, const SuspendedThreads& threads, bool wow, O
     auto status = q_proc(proc, ProcessBasicInformation, &pbi, sizeof(pbi), nullptr);
     if (status != 0) return fail(GetLastError(), "NtQueryInformationProcess(PEB) status={:#x}", static_cast<ULONG>(status));
     if (!exclude(reinterpret_cast<std::uintptr_t>(pbi.PebBaseAddress), fail)) return false;
-    os.target_peb = reinterpret_cast<std::uintptr_t>(pbi.PebBaseAddress);
+    memory.target_peb = reinterpret_cast<std::uintptr_t>(pbi.PebBaseAddress);
     if (wow) {
         ULONG_PTR peb32 = 0;
         status = q_proc(proc, ProcessWow64Information, &peb32, sizeof(peb32), nullptr);
         if (status != 0) return fail(GetLastError(), "NtQueryInformationProcess(WOW64 PEB) status={:#x}", static_cast<ULONG>(status));
         if (!exclude(peb32, fail)) return false;
-        os.target_peb = static_cast<std::uintptr_t>(peb32);
+        memory.target_peb = static_cast<std::uintptr_t>(peb32);
     }
     for (const auto& [tid, th] : threads.handles) {
         ThreadBasicInfo tbi{};
-        if (q_thr(th, 0, &tbi, sizeof(tbi), nullptr) != 0 || !tbi.teb_base_address) continue;
+        if (q_thr(th, 0, &tbi, sizeof(tbi), nullptr) != 0 || !tbi.teb_base_address)
+            return fail(ERROR_NOT_FOUND, "native TEB unavailable tid={}", tid);
         auto teb = reinterpret_cast<std::uintptr_t>(tbi.teb_base_address);
-        if (!exclude(teb)) continue;
+        if (!exclude(teb, fail)) return false;
         if (wow) {
+            // In compatibility mode CONTEXT.Rsp can point into the x86 business stack.
+            // Read the native stack reservation from TEB64 (Windows build 26100).
+            std::uintptr_t deallocation_stack{}, stack_base{};
+            if (!read_remote(proc, teb + 0x1478, deallocation_stack) ||
+                !read_remote(proc, teb + 0x08, stack_base))
+                return fail(GetLastError(), "TEB64 native stack read tid={}", tid);
+            if (!deallocation_stack && stack_base < 0x1000)
+                return fail(ERROR_INVALID_ADDRESS, "TEB64 native stack missing tid={}", tid);
+            if (!exclude(deallocation_stack ? deallocation_stack : stack_base - 0x1000, fail)) return false;
             teb += 0x2000;
             if (!exclude(teb)) continue;
         }
-        os.target_tebs.emplace(tid, teb);
+        memory.target_tebs.emplace(tid, teb);
     }
     return exclude(0x7ffe0000, fail);  // KUSER_SHARED_DATA
 }
 
-void collect_thread_stack_bases(
-    HANDLE proc, HANDLE th, bool target_is_wow64, std::set<std::uintptr_t>& out_bases) {
-    CONTEXT ctx64{};
-    ctx64.ContextFlags = CONTEXT_CONTROL;
-    if (GetThreadContext(th, &ctx64) && ctx64.Rsp) {
-        MEMORY_BASIC_INFORMATION smbi{};
-        if (VirtualQueryEx(proc, reinterpret_cast<LPCVOID>(ctx64.Rsp), &smbi, sizeof(smbi)) == sizeof(smbi) &&
-            smbi.AllocationBase) {
-            out_bases.insert(reinterpret_cast<std::uintptr_t>(smbi.AllocationBase));
-        }
+bool collect_thread_stack_bases(HANDLE proc, HANDLE thread, bool wow64, std::set<std::uintptr_t>& bases) {
+    std::uintptr_t sp{};
+    if (wow64) {
+        WOW64_CONTEXT ctx{};
+        ctx.ContextFlags = WOW64_CONTEXT_CONTROL;
+        if (!Wow64GetThreadContext(thread, &ctx)) return false;
+        sp = ctx.Esp;
+    } else {
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_CONTROL;
+        if (!GetThreadContext(thread, &ctx)) return false;
+        sp = ctx.Rsp;
     }
-    if (target_is_wow64) {
-        WOW64_CONTEXT wctx{};
-        wctx.ContextFlags = WOW64_CONTEXT_CONTROL;
-        if (Wow64GetThreadContext(th, &wctx) && wctx.Esp) {
-            MEMORY_BASIC_INFORMATION smbi{};
-            if (VirtualQueryEx(proc, reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(wctx.Esp)),
-                               &smbi, sizeof(smbi)) == sizeof(smbi) && smbi.AllocationBase) {
-                out_bases.insert(reinterpret_cast<std::uintptr_t>(smbi.AllocationBase));
-            }
-        }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQueryEx(proc, reinterpret_cast<void*>(sp), &mbi, sizeof(mbi)) || !mbi.AllocationBase) return false;
+    bases.insert(reinterpret_cast<std::uintptr_t>(mbi.AllocationBase));
+    return true;
+}
+
+bool collect_ownership(HANDLE proc, SuspendedThreads& suspended, const SavestateSharedState* shared,
+                       const std::vector<ModuleRange>& mods, NtQueryInformationThreadFn q_thr,
+                       bool wow64, LoadError fail) {
+    auto& memory = suspended.memory;
+    memory = {};
+    if (!collect_os_memory(proc, suspended, wow64, memory, fail)) return false;
+    for (const auto& [tid, thread] : suspended.handles) {
+        const bool rollback = classify_thread(shared, tid, thread, mods, q_thr) == ThreadDomain::rollback;
+        auto& stacks = rollback ? memory.rollback_stacks : memory.os_bases;
+        if (!collect_thread_stack_bases(proc, thread, wow64, stacks) && rollback)
+            return fail(GetLastError(), "rollback stack missing tid={}", tid);
     }
+
+    auto& owned = memory.owned_private_bases;
+    for (const auto& entry : shared->alloc_entries) {
+        const auto base = static_cast<std::uintptr_t>(entry.base);
+        if (base > 1) owned.insert(base);
+    }
+    // Parked reservations belong exclusively to other slots.
+    for (LONG i = 0; i < shared->pin_count; ++i) {
+        const auto& pin = shared->pin_entries[i];
+        if (pin.state == pin_state_parked) owned.erase(pin.base);
+    }
+    owned.insert(memory.rollback_stacks.begin(), memory.rollback_stacks.end());
+    for (auto base : memory.os_bases) owned.erase(base);
+    return true;
+}
+
+bool is_rollback_image(const std::vector<ModuleRange>& mods, std::uintptr_t address) {
+    const auto* module = find_module(mods, address);
+    return module && !module->is_windows_sys && !is_hook_module(module);
 }
 
 bool is_wow64_target(HANDLE proc) {
@@ -315,8 +468,246 @@ std::uintptr_t target_ntdll_base(const std::vector<ModuleRange>& mods, bool wow6
     return 0;
 }
 
+bool read_target_pointer(HANDLE proc, std::uintptr_t address, bool wow64, std::uintptr_t& value) {
+    if (wow64) {
+        std::uint32_t pointer{};
+        if (!read_remote(proc, address, pointer)) return false;
+        value = pointer;
+        return true;
+    }
+    std::uint64_t pointer{};
+    if (!read_remote(proc, address, pointer)) return false;
+    value = static_cast<std::uintptr_t>(pointer);
+    return true;
+}
+
+bool check_cs_list_safepoint(HANDLE proc, const SavestateSharedState* shared,
+                             const SuspendedThreads& suspended, const std::vector<ModuleRange>& mods,
+                             NtQueryInformationThreadFn q_thr, bool wow64, std::uintptr_t head,
+                             std::string& reason) {
+    const auto check = [&]<class Word>() {
+        Word address = static_cast<Word>(head);
+        for (std::size_t count = 0; count < 65536; ++count) {
+            Word links[2]{};
+            if (!read_remote(proc, address, links)) {
+                reason = std::format("RtlCriticalSectionList read failed at {:#x}", static_cast<std::uintptr_t>(address));
+                return false;
+            }
+            if (address != static_cast<Word>(head)) {
+                Word cs_word{};
+                if (!read_remote(proc, static_cast<std::uintptr_t>(address) - sizeof(Word), cs_word)) {
+                    reason = std::format("critical section pointer read failed at {:#x}",
+                                         static_cast<std::uintptr_t>(address) - sizeof(Word));
+                    return false;
+                }
+                const auto cs = static_cast<std::uintptr_t>(cs_word);
+                if (cs) {
+                    Word owner_word{};
+                    const auto owner_offset = sizeof(Word) == 4 ? 0x0c : 0x10;
+                    if (!read_remote(proc, cs + owner_offset, owner_word)) {
+                        reason = std::format("critical section owner read failed at {:#x}", cs);
+                        return false;
+                    }
+                    const auto owner = static_cast<DWORD>(owner_word);
+                    if (owner) {
+                        MEMORY_BASIC_INFORMATION mbi{};
+                        if (!VirtualQueryEx(proc, reinterpret_cast<void*>(cs), &mbi, sizeof(mbi))) {
+                            reason = std::format("critical section mapping unavailable at {:#x}", cs);
+                            return false;
+                        }
+                        const auto base = reinterpret_cast<std::uintptr_t>(mbi.AllocationBase);
+                        const bool rollback = (mbi.Type == MEM_PRIVATE && suspended.memory.owned_private_bases.contains(base)) ||
+                                              (mbi.Type == MEM_IMAGE && is_rollback_image(mods, cs));
+                        const auto owner_domain = classify_thread_id(shared, owner, suspended.handles, mods, q_thr);
+                        if (rollback != (owner_domain == ThreadDomain::rollback)) {
+                            reason = std::format("cross-domain critical section cs={:#x} owner_tid={} rollback={} owner_domain={}",
+                                                 cs, owner, rollback, static_cast<std::uint32_t>(owner_domain));
+                            return false;
+                        }
+                    }
+                }
+            }
+            address = links[0];
+            if (address == static_cast<Word>(head)) return true;
+        }
+        reason = std::format("RtlCriticalSectionList limit at {:#x}", head);
+        return false;
+    };
+    return wow64 ? check.template operator()<std::uint32_t>()
+                 : check.template operator()<std::uint64_t>();
+}
+
+bool check_safepoint(HANDLE proc, const SavestateSharedState* shared,
+                     SuspendedThreads& suspended, const std::vector<ModuleRange>& mods,
+                     NtQueryInformationThreadFn q_thr, bool wow64,
+                     std::uint64_t cs_list_rva, std::string& reason) {
+    for (const auto& [tid, thread] : suspended.handles) {
+        if (classify_thread(shared, tid, thread, mods, q_thr) != ThreadDomain::rollback) continue;
+        const bool parked = thread_domain_is_parked(shared, tid);
+        CONTEXT native{};
+        native.ContextFlags = CONTEXT_CONTROL;
+        const bool got_native = GetThreadContext(thread, &native) != FALSE;
+        WOW64_CONTEXT guest{};
+        guest.ContextFlags = WOW64_CONTEXT_CONTROL;
+        const bool got_guest = !wow64 || Wow64GetThreadContext(thread, &guest);
+        const auto ip = static_cast<std::uintptr_t>(wow64 ? guest.Eip : native.Rip);
+        const auto* module = find_module(mods, ip);
+        if (!parked || !got_native || !got_guest || (wow64 && native.SegCs != 0x23) ||
+            !module || module->filename != (wow64 ? L"timetranslehook32.dll" : L"timetranslehook64.dll")) {
+            char name[512]{};
+            if (module) WideCharToMultiByte(CP_UTF8, 0, module->filename.c_str(), -1, name, sizeof(name), nullptr, nullptr);
+            reason = std::format("rollback unsafe tid={} parked={} cs={:#x} ip={:#x} module={}",
+                                 tid, parked, native.SegCs, ip, *name ? name : "<unknown>");
+            return false;
+        }
+    }
+    if (!collect_ownership(proc, suspended, shared, mods, q_thr, wow64, {&reason})) return false;
+    const auto peb = suspended.memory.target_peb;
+    const std::uintptr_t process_heap_offset = wow64 ? 0x18 : 0x30;
+    const std::uintptr_t fast_peb_lock_offset = wow64 ? 0x1c : 0x38;
+    const std::uintptr_t loader_lock_offset = wow64 ? 0xa0 : 0x110;
+    const std::uintptr_t heap_lock_variable_offset = wow64 ? 0xc8 : 0x160;
+    const std::uintptr_t cs_owner_offset = wow64 ? 0x0c : 0x10;
+    std::uintptr_t process_heap{}, fast_peb_lock{}, loader_lock{};
+    if (!read_target_pointer(proc, peb + process_heap_offset, wow64, process_heap) ||
+        !read_target_pointer(proc, peb + fast_peb_lock_offset, wow64, fast_peb_lock) ||
+        !read_target_pointer(proc, peb + loader_lock_offset, wow64, loader_lock)) {
+        reason = std::format("PEB lock pointer read failed at {:#x}", peb);
+        return false;
+    }
+    const auto lock_owner = [&](std::uintptr_t lock, DWORD& owner) {
+        std::uintptr_t owner_value{};
+        if (!lock || !read_target_pointer(proc, lock + cs_owner_offset, wow64, owner_value)) return false;
+        owner = static_cast<DWORD>(owner_value);
+        return true;
+    };
+    DWORD owner{};
+    if (fast_peb_lock && !lock_owner(fast_peb_lock, owner)) {
+        reason = std::format("FastPebLock owner read failed at {:#x}", fast_peb_lock);
+        return false;
+    }
+    if (owner && classify_thread_id(shared, owner, suspended.handles, mods, q_thr) == ThreadDomain::rollback) {
+        reason = std::format("FastPebLock owned by rollback tid={}", owner);
+        return false;
+    }
+    owner = 0;
+    if (loader_lock && !lock_owner(loader_lock, owner)) {
+        reason = std::format("LoaderLock owner read failed at {:#x}", loader_lock);
+        return false;
+    }
+    if (owner && classify_thread_id(shared, owner, suspended.handles, mods, q_thr) == ThreadDomain::rollback) {
+        reason = std::format("LoaderLock owned by rollback tid={}", owner);
+        return false;
+    }
+
+    const auto check_heap_lock = [&](std::uintptr_t heap, bool rollback) {
+        if (!heap) return true;
+        std::uintptr_t lock{};
+        if (!read_target_pointer(proc, heap + heap_lock_variable_offset, wow64, lock)) {
+            reason = std::format("heap LockVariable read failed at {:#x}", heap);
+            return false;
+        }
+        if (!lock) return true;
+        DWORD lock_tid{};
+        if (!lock_owner(lock, lock_tid)) {
+            reason = std::format("heap lock owner read failed at {:#x}", lock);
+            return false;
+        }
+        if (!lock_tid) return true;
+        const auto domain = classify_thread_id(shared, lock_tid, suspended.handles, mods, q_thr);
+        if (rollback != (domain == ThreadDomain::rollback)) {
+            reason = std::format("{} lock owned across domain heap={:#x} lock={:#x} tid={} domain={}",
+                                 rollback ? "rollback heap" : "ProcessHeap", heap, lock, lock_tid,
+                                 static_cast<std::uint32_t>(domain));
+            return false;
+        }
+        return true;
+    };
+    if (!check_heap_lock(process_heap, false) ||
+        !check_heap_lock(shared->rollback_heap_handle, true)) return false;
+
+    const auto ntdll_base = target_ntdll_base(mods, wow64);
+    if (!ntdll_base) {
+        reason = "target ntdll module is missing";
+        return false;
+    }
+    if (!check_cs_list_safepoint(proc, shared, suspended, mods, q_thr, wow64,
+            ntdll_base + static_cast<std::uintptr_t>(cs_list_rva), reason))
+        return false;
+
+    for (const auto& [tid, thread] : suspended.handles) {
+        if (classify_thread(shared, tid, thread, mods, q_thr) != ThreadDomain::system) continue;
+        std::uintptr_t ip{};
+        if (wow64) {
+            WOW64_CONTEXT context{};
+            context.ContextFlags = WOW64_CONTEXT_CONTROL;
+            if (!Wow64GetThreadContext(thread, &context)) {
+                reason = std::format("system thread context failed tid={}", tid);
+                return false;
+            }
+            ip = context.Eip;
+        } else {
+            CONTEXT context{};
+            context.ContextFlags = CONTEXT_CONTROL;
+            if (!GetThreadContext(thread, &context)) {
+                reason = std::format("system thread context failed tid={}", tid);
+                return false;
+            }
+            ip = static_cast<std::uintptr_t>(context.Rip);
+        }
+        const auto* module = find_module(mods, ip);
+        if (module && !module->is_windows_sys) {
+            reason = std::format("system thread executing non-Windows code tid={} ip={:#x} module_base={:#x}",
+                                 tid, ip, module->base);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool suspend_at_safepoint(HANDLE proc, DWORD pid, const SavestateSharedState* shared,
+                          std::uint64_t cs_list_rva, bool wow64, SuspendedThreads& suspended,
+                          std::vector<ModuleRange>& mods, ErrorCode& error, std::string& detail) {
+    detail.clear();
+    mods = enum_modules(proc);
+    if (mods.empty()) {
+        error = ErrorCode::savestate_failed;
+        detail = std::format("enum_modules pid={} err={}", pid, GetLastError());
+        return false;
+    }
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto q_thr = std::bit_cast<NtQueryInformationThreadFn>(GetProcAddress(ntdll, "NtQueryInformationThread"));
+    // Ignore stale table entries for threads which have already exited.
+    const auto tids = enum_tids(pid);
+    const auto deadline = GetTickCount64() + 300;
+    while (GetTickCount64() < deadline && std::any_of(tids.begin(), tids.end(), [&](DWORD tid) {
+        return thread_domain_get(shared, tid) == ThreadDomain::rollback && !thread_domain_is_parked(shared, tid);
+    })) Sleep(2);
+    for (unsigned attempt = 0; attempt < 60; ++attempt) {
+        std::string suspend_error;
+        if (!suspended.suspend(pid, {&suspend_error})) {
+            error = ErrorCode::savestate_failed;
+            detail = std::move(suspend_error);
+            return false;
+        }
+        std::string reason;
+        if (check_safepoint(proc, shared, suspended, mods, q_thr, wow64, cs_list_rva, reason)) {
+            error = ErrorCode::ok;
+            detail.clear();
+            return true;
+        }
+        detail = std::move(reason);
+        suspended.resume();
+        Sleep(4);
+    }
+    error = ErrorCode::savestate_busy;
+    log_line("savestate", std::format("safepoint busy pid={} reason={}", pid, detail));
+    return false;
+}
+
 template<class Word>
-bool capture_cs_owners(HANDLE proc, std::uintptr_t head, std::map<std::uintptr_t, std::uintptr_t>& out);
+bool capture_cs_owners(HANDLE proc, std::uintptr_t head, std::map<std::uintptr_t, std::uintptr_t>& out,
+                       LoadError fail);
 
 UniqueHandle duplicate_disk_handle(HANDLE proc, HANDLE handle) {
     HANDLE raw{};
@@ -381,323 +772,201 @@ void restore_file_positions(HANDLE proc, const Snapshot& snap) {
         auto dup = duplicate_disk_handle(proc, f.handle);
         BY_HANDLE_FILE_INFORMATION info{};
         LARGE_INTEGER cur{};
-        if (dup.valid() && GetFileInformationByHandle(dup.get(), &info) &&
-            info.dwVolumeSerialNumber == f.volume_serial &&
-            info.nFileIndexHigh == f.file_index_high && info.nFileIndexLow == f.file_index_low &&
-            SetFilePointerEx(dup.get(), LARGE_INTEGER{}, &cur, FILE_CURRENT) && cur.QuadPart != f.pos.QuadPart)
-            SetFilePointerEx(dup.get(), f.pos, nullptr, FILE_BEGIN);
+        if (!dup.valid() || !GetFileInformationByHandle(dup.get(), &info)) {
+            log_line("savestate", std::format("file handle missing or unavailable handle={} index={:x}:{:x} err={}",
+                                             f.handle, f.file_index_high, f.file_index_low, GetLastError()));
+        } else if (info.dwVolumeSerialNumber != f.volume_serial ||
+                   info.nFileIndexHigh != f.file_index_high || info.nFileIndexLow != f.file_index_low) {
+            log_line("savestate", std::format("file handle reused handle={} saved_index={:x}:{:x}",
+                                             f.handle, f.file_index_high, f.file_index_low));
+        } else if (!SetFilePointerEx(dup.get(), LARGE_INTEGER{}, &cur, FILE_CURRENT) ||
+                   (cur.QuadPart != f.pos.QuadPart && !SetFilePointerEx(dup.get(), f.pos, nullptr, FILE_BEGIN))) {
+            log_line("savestate", std::format("SetFilePointerEx failed handle={} pos={} err={}",
+                                             f.handle, f.pos.QuadPart, GetLastError()));
+        }
     }
 }
 
-bool take_snapshot(HANDLE proc, DWORD pid, SuspendedThreads& suspended, Snapshot& snap) {
-    snap.target_is_wow64 = is_wow64_target(proc);
-    auto mods = enum_modules(proc);
-    if (mods.empty()) return false;
-    OsMemory os;
-    if (!suspended.suspend(pid) || !collect_os_memory(proc, suspended, snap.target_is_wow64, os))
-        return false;
+bool take_snapshot(HANDLE proc, SavestateSharedState* shared,
+                   SuspendedThreads& suspended, const std::vector<ModuleRange>& mods,
+                   Snapshot& snap, std::string& detail) {
+    const LoadError fail{&detail};
+    const auto& memory = suspended.memory;
+    const auto& owned_private_bases = memory.owned_private_bases;
+    snap.dibs = capture_dibs(shared);
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     capture_file_positions(proc, ntdll, snap);
     auto q_thr = std::bit_cast<NtQueryInformationThreadFn>(GetProcAddress(ntdll, "NtQueryInformationThread"));
 
-    auto& skip_alloc_bases = os.alloc_bases;
-    skip_alloc_bases.insert(snap.sys_heap_base);
     for (const auto& [tid, th] : suspended.handles) {
-        snap.all_tids_at_save.insert(tid);
+        if (classify_thread(shared, tid, th, mods, q_thr) != ThreadDomain::rollback) continue;
+
         SavedThread st{};
         st.tid = tid;
         st.is_wow64 = snap.target_is_wow64;
-        if (q_thr(th, 9, &st.start_addr, sizeof(st.start_addr), nullptr) != 0) continue;
-        const auto* m = find_module(mods, st.start_addr);
-        const bool is_sys = (m && m->is_windows_sys);
-        if (is_sys) {
-            collect_thread_stack_bases(proc, th, snap.target_is_wow64, skip_alloc_bases);
-            continue;
-        }
-
+        HANDLE duplicate{};
+        if (!DuplicateHandle(GetCurrentProcess(), th, GetCurrentProcess(), &duplicate,
+                             THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0))
+            return fail(GetLastError(), "DuplicateHandle rollback tid={}", tid);
+        st.handle.reset(duplicate);
+        static_cast<void>(q_thr(th, 9, &st.start_addr, sizeof(st.start_addr), nullptr));
+        const auto found = memory.target_tebs.find(tid);
+        if (found == memory.target_tebs.end()) return fail(ERROR_NOT_FOUND, "rollback TEB missing tid={}", tid);
+        const auto teb = found->second;
+        if ((st.is_wow64 && !read_remote(proc, teb, st.exception_list)) ||
+            !read_remote(proc, teb + (st.is_wow64 ? 0x034 : 0x068), st.last_error) ||
+            !read_remote(proc, teb + (st.is_wow64 ? 0xbf4 : 0x1250), st.last_status))
+            return fail(GetLastError(), "read rollback TEB tid={} va={:#x}", tid, teb);
         if (st.is_wow64) {
             st.wow_ctx.ContextFlags = WOW64_CONTEXT_FULL | WOW64_CONTEXT_EXTENDED_REGISTERS;
-            if (!Wow64GetThreadContext(th, &st.wow_ctx)) continue;
+            if (!Wow64GetThreadContext(th, &st.wow_ctx))
+                return fail(GetLastError(), "Wow64GetThreadContext rollback tid={}", tid);
         } else {
             st.ctx64.ContextFlags = CONTEXT_FULL;
-            if (!GetThreadContext(th, &st.ctx64)) continue;
+            if (!GetThreadContext(th, &st.ctx64))
+                return fail(GetLastError(), "GetThreadContext rollback tid={}", tid);
         }
-        snap.threads.push_back(st);
+        snap.threads.push_back(std::move(st));
     }
 
-    // Pass 1: record full reserved spans of every MEM_PRIVATE AllocationBase
-    std::map<std::uintptr_t, std::size_t> spans;
+    // Pass 1 includes reserved-only parts of each owned allocation for pinning.
     std::uintptr_t addr = 0;
     MEMORY_BASIC_INFORMATION mbi{};
     while (VirtualQueryEx(proc, reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == sizeof(mbi)) {
         const auto base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
         const auto ab = reinterpret_cast<std::uintptr_t>(mbi.AllocationBase);
-        if (mbi.Type == MEM_PRIVATE && ab != 0 && !skip_alloc_bases.count(ab) && !snap.in_sys_heap(base)) {
-            const std::size_t end_off = (base + mbi.RegionSize) - ab;
-            auto& span = spans[ab];
-            if (end_off > span) span = end_off;
-        }
         const auto next = base + mbi.RegionSize;
+        if (mbi.Type == MEM_PRIVATE && owned_private_bases.contains(ab))
+            snap.priv_alloc_spans[ab] = next - ab;
         if (next <= addr) break;
         addr = next;
     }
 
-    // Include read-only and executable private pages (e.g. JIT code).
+    // Pass 2 includes read-only and executable private pages (e.g. JIT code).
     addr = 0;
     while (VirtualQueryEx(proc, reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == sizeof(mbi)) {
         const auto base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
         const auto alloc_base = reinterpret_cast<std::uintptr_t>(mbi.AllocationBase);
-        if (mbi.State == MEM_COMMIT && !skip_alloc_bases.count(alloc_base) && !snap.in_sys_heap(base)) {
-            bool take = false;
-            if (mbi.Type == MEM_PRIVATE && is_readable_private_protect(mbi.Protect)) {
-                take = true;
-            } else if (mbi.Type == MEM_IMAGE && is_writable_protect(mbi.Protect)) {
-                const auto* m = find_module(mods, base);
-                if (m && !m->is_windows_sys) take = true;
-            }
-            if (take) {
-                SavedRegion reg;
-                reg.base = base;
-                reg.alloc_base = alloc_base;
-                reg.size = mbi.RegionSize;
-                reg.protect = mbi.Protect;
-                reg.type = mbi.Type;
-                reg.data.resize(reg.size);
-                SIZE_T read = 0;
-                if (ReadProcessMemory(proc, mbi.BaseAddress, reg.data.data(), reg.size, &read) &&
-                    read == reg.size) {
-                    snap.bytes += reg.size;
-                    snap.regions.push_back(std::move(reg));
-                    if (auto span = spans.extract(alloc_base); !span.empty())
-                        snap.priv_alloc_spans.insert(std::move(span));
-                }
-            }
+        const bool take = (mbi.Type == MEM_PRIVATE && owned_private_bases.contains(alloc_base) &&
+                           is_readable_private_protect(mbi.Protect)) ||
+                          (mbi.Type == MEM_IMAGE && is_writable_protect(mbi.Protect) && is_rollback_image(mods, base));
+        if (mbi.State == MEM_COMMIT && take) {
+            SavedRegion reg;
+            reg.base = base;
+            reg.alloc_base = alloc_base;
+            reg.size = mbi.RegionSize;
+            reg.protect = mbi.Protect;
+            reg.type = mbi.Type;
+            reg.data.resize(reg.size);
+            SIZE_T read = 0;
+            const BOOL ok = ReadProcessMemory(proc, mbi.BaseAddress, reg.data.data(), reg.size, &read);
+            if (!ok || read != reg.size)
+                return fail(ok ? ERROR_PARTIAL_COPY : GetLastError(),
+                            "ReadProcessMemory snapshot va={:#x} bytes={} read={}", base, reg.size, read);
+            snap.bytes += reg.size;
+            snap.regions.push_back(std::move(reg));
         }
         const auto next = base + mbi.RegionSize;
         if (next <= addr) break;
         addr = next;
     }
     const auto base = target_ntdll_base(mods, snap.target_is_wow64);
-    if (!base) return false;
+    if (!base) return fail(ERROR_MOD_NOT_FOUND, "target ntdll missing during capture");
     const auto head = base + snap.cs_list_rva;
     return snap.target_is_wow64
-        ? capture_cs_owners<std::uint32_t>(proc, head, snap.cs_owner_at_save)
-        : capture_cs_owners<std::uint64_t>(proc, head, snap.cs_owner_at_save);
+        ? capture_cs_owners<std::uint32_t>(proc, head, snap.cs_owner_at_save, fail)
+        : capture_cs_owners<std::uint64_t>(proc, head, snap.cs_owner_at_save, fail);
 }
 
-struct FlsNode {
-    std::uintptr_t address;
-    std::vector<std::uint8_t> bytes;
-};
-
-// Build 26100 ntdll: detach post-save threads' FLS nodes cleanly (avoiding stale-heap destroy_fls on exit)
-// and preserve live LIST_ENTRY links for surviving pre-save threads (updating ntdll sentinel if needed).
 template<class Word>
-bool capture_fls(HANDLE proc, const OsMemory& os, const Snapshot& snap,
-                 const std::vector<ModuleRange>& mods,
-                 std::vector<FlsNode>& nodes, std::vector<FlsNode>& teb_clears, LoadError fail) {
-    constexpr auto offset = sizeof(Word) == 4 ? 0xfb4 : 0x17c8;
-    std::map<Word, std::vector<std::uintptr_t>> node_teb_fields;
-    std::set<Word> pre_save_nodes;
-    std::set<Word> post_save_nodes;
-    for (const auto& [tid, teb] : os.target_tebs) {
-        Word data{};
-        if (!ReadProcessMemory(proc, reinterpret_cast<void*>(teb + offset), &data, sizeof(data), nullptr))
-            return fail(GetLastError(), "ReadProcessMemory(FLS) tid={} va={:#x} bytes={}", tid, teb + offset, sizeof(data));
-        if (!snap.all_tids_at_save.count(tid)) {
-            // Post-save transient threads have TLS pointers into rolled-back ProcessHeap/LdrpTlsHeap.
-            // Suppress DLL_THREAD_DETACH / LdrpFreeTls / TlsExpansionSlots free when they later exit.
-            constexpr std::uintptr_t tls_ptr_off = sizeof(Word) == 4 ? 0x002c : 0x0058;
-            constexpr std::uintptr_t tls_exp_off = sizeof(Word) == 4 ? 0x0f94 : 0x1780;
-            constexpr std::uintptr_t flags_off = sizeof(Word) == 4 ? 0x0fca : 0x17ee;
-            teb_clears.push_back({teb + tls_ptr_off, std::vector<std::uint8_t>(sizeof(Word), 0)});
-            teb_clears.push_back({teb + tls_exp_off, std::vector<std::uint8_t>(sizeof(Word), 0)});
-            std::uint16_t flags{};
-            if (ReadProcessMemory(proc, reinterpret_cast<void*>(teb + flags_off), &flags, sizeof(flags), nullptr)) {
-                flags = static_cast<std::uint16_t>(flags | 0x2000U);
-                std::vector<std::uint8_t> fb(sizeof(flags));
-                std::memcpy(fb.data(), &flags, sizeof(flags));
-                teb_clears.push_back({teb + flags_off, std::move(fb)});
-            }
-        }
-        if (!data) continue;
-        node_teb_fields[data].push_back(teb + offset);
-        if (snap.all_tids_at_save.count(tid)) pre_save_nodes.insert(data);
-        else post_save_nodes.insert(data);
-    }
-    if (node_teb_fields.empty()) return true;
-
-    const Word start = node_teb_fields.begin()->first;
-    struct RingEntry {
-        Word addr;
-        bool in_ntdll;
-        bool detach;
-        Word orig_flink;
-        Word orig_blink;
-    };
-    std::vector<RingEntry> ring;
-    Word addr = start, previous = 0, tail = 0;
-    bool saw_head = false;
-    std::set<Word> unseen;
-    for (const auto& [n, _] : node_teb_fields) unseen.insert(n);
-
-    for (unsigned count = 0; count < 4096; ++count) {
-        const auto ptr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(addr));
-        Word links[2];
-        if (!ReadProcessMemory(proc, ptr, links, sizeof(links), nullptr))
-            return fail(GetLastError(), "ReadProcessMemory(FLS) va={:#x} bytes={}", addr, sizeof(links));
-        if (count == 0) tail = links[1];
-        else if (links[1] != previous) return fail(ERROR_INVALID_DATA, "FLS backlink va={:#x}", addr);
-
-        const auto* module = find_module(mods, addr);
-        const bool in_ntdll = module && module->filename == L"ntdll.dll";
-        saw_head |= in_ntdll;
-        const bool detach = !in_ntdll && post_save_nodes.count(addr) && !pre_save_nodes.count(addr);
-        ring.push_back({addr, in_ntdll, detach, links[0], links[1]});
-        unseen.erase(addr);
-        previous = addr;
-        addr = links[0];
-        if (addr == start) {
-            if (previous != tail || !saw_head || !unseen.empty())
-                return fail(ERROR_INVALID_DATA, "FLS ring va={:#x}", start);
-            // Build kept circular ring after detaching post-save nodes.
-            std::vector<RingEntry> kept;
-            kept.reserve(ring.size());
-            for (const auto& e : ring) {
-                if (e.detach) {
-                    for (auto teb_field : node_teb_fields[e.addr]) {
-                        teb_clears.push_back({teb_field, std::vector<std::uint8_t>(sizeof(Word), 0)});
-                    }
-                } else {
-                    kept.push_back(e);
-                }
-            }
-            if (kept.empty()) return fail(ERROR_INVALID_DATA, "FLS ring empty va={:#x}", start);
-            const std::size_t k = kept.size();
-            for (std::size_t idx = 0; idx < k; ++idx) {
-                const Word new_flink = kept[(idx + 1) % k].addr;
-                const Word new_blink = kept[(idx + k - 1) % k].addr;
-                // Always write non-ntdll kept nodes (heap will be rolled back); write ntdll sentinel ONLY if links changed.
-                if (!kept[idx].in_ntdll || new_flink != kept[idx].orig_flink || new_blink != kept[idx].orig_blink) {
-                    Word out_links[2] = {new_flink, new_blink};
-                    FlsNode fn{static_cast<std::uintptr_t>(kept[idx].addr), std::vector<std::uint8_t>(sizeof(out_links))};
-                    std::memcpy(fn.bytes.data(), out_links, sizeof(out_links));
-                    nodes.push_back(std::move(fn));
-                }
-            }
-            return true;
-        }
-    }
-    return fail(ERROR_INVALID_DATA, "FLS ring limit va={:#x}", addr);
-}
-
-// Preserve live ntdll RtlCriticalSectionList circular ring, detaching any post-save heap debug nodes
-// (so rolled-back heap reuse cannot corrupt RtlCriticalSectionList across multiple loads).
-template<class Word>
-bool capture_cs_owners(HANDLE proc, std::uintptr_t head, std::map<std::uintptr_t, std::uintptr_t>& out) {
+bool capture_cs_owners(HANDLE proc, std::uintptr_t head, std::map<std::uintptr_t, std::uintptr_t>& out,
+                       LoadError fail) {
     const Word start = static_cast<Word>(head);
     Word addr = start, previous = 0, tail = 0;
     for (unsigned count = 0; count < 65536; ++count) {
         const auto ptr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(addr));
         Word links[2];
-        if (!ReadProcessMemory(proc, ptr, links, sizeof(links), nullptr)) return false;
+        if (!ReadProcessMemory(proc, ptr, links, sizeof(links), nullptr))
+            return fail(GetLastError(), "ReadProcessMemory(CS links) va={:#x} previous={:#x}", addr, previous);
         if (count == 0) tail = links[1];
-        else if (links[1] != previous) return false;
+        else if (links[1] != previous)
+            return fail(ERROR_INVALID_DATA, "CS va={:#x} previous={:#x} backlink={:#x}", addr, previous, links[1]);
         if (addr != start) {
             Word cs{};
             if (!ReadProcessMemory(proc, reinterpret_cast<void*>(addr - sizeof(Word)), &cs, sizeof(cs), nullptr))
-                return false;
+                return fail(GetLastError(), "ReadProcessMemory(CS pointer) node={:#x} va={:#x}", addr, addr - sizeof(Word));
             out.emplace(addr, cs);
         }
         previous = addr;
         addr = links[0];
-        if (addr == start) return previous == tail;
+        if (addr == start)
+            return previous == tail || fail(ERROR_INVALID_DATA, "CS head={:#x} previous={:#x} backlink={:#x}",
+                                            start, previous, tail);
     }
-    return false;
+    return fail(ERROR_INVALID_DATA, "CS list limit va={:#x} previous={:#x}", addr, previous);
 }
+
+struct CsPatch {
+    std::uintptr_t address;
+    std::vector<std::uint8_t> bytes;
+};
 
 template<class Word>
 bool capture_cs_list(HANDLE proc, const Snapshot& snap, const std::vector<ModuleRange>& mods,
-                     std::uintptr_t head, std::vector<FlsNode>& nodes,
+                     std::uintptr_t head, const auto& replaced, std::vector<CsPatch>& patches,
                      std::map<std::uintptr_t, std::uintptr_t>& unlinked_debug, LoadError fail) {
     struct RingEntry {
         Word addr;
-        Word cs;
-        bool in_ntdll;
-        bool detach;
-        Word orig_flink;
-        Word orig_blink;
+        Word flink;
+        Word blink;
     };
-    std::vector<RingEntry> ring;
+    std::vector<RingEntry> kept;
     const Word start = static_cast<Word>(head);
     Word addr = start, previous = 0, tail = 0;
-    bool saw_ntdll = false;
     // DebugInfo begins two pointer widths before ProcessLocksList on both architectures.
     for (const auto& [entry, cs] : snap.cs_owner_at_save)
         if (cs) unlinked_debug.emplace(cs, entry - 2 * sizeof(Word));
     for (unsigned count = 0; count < 65536; ++count) {
-        const auto ptr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(addr));
         Word links[2];
-        if (!ReadProcessMemory(proc, ptr, links, sizeof(links), nullptr))
+        if (!read_remote(proc, addr, links))
             return fail(GetLastError(), "ReadProcessMemory(CS links) va={:#x} bytes={}", addr, sizeof(links));
         if (count == 0) tail = links[1];
         else if (links[1] != previous) return fail(ERROR_INVALID_DATA, "CS backlink va={:#x}", addr);
 
-        const auto* module = find_module(mods, addr);
-        const bool in_ntdll = module && module->filename == L"ntdll.dll";
-        saw_ntdll |= in_ntdll;
-        Word cs{};
-        if (addr != start && !ReadProcessMemory(proc, reinterpret_cast<void*>(addr - sizeof(Word)),
-                                                &cs, sizeof(cs), nullptr))
-            return fail(GetLastError(), "ReadProcessMemory(CS owner) va={:#x} bytes={}", addr - sizeof(Word), sizeof(cs));
-        const auto saved = snap.cs_owner_at_save.find(addr);
-        const bool same_owner = saved != snap.cs_owner_at_save.end() && saved->second == cs;
-        if (same_owner) unlinked_debug.erase(cs);
-        ring.push_back({addr, cs, in_ntdll, !in_ntdll && !same_owner, links[0], links[1]});
+        bool detach = false;
+        if (addr != start) {
+            Word cs{};
+            if (!read_remote(proc, addr - sizeof(Word), cs))
+                return fail(GetLastError(), "ReadProcessMemory(CS owner) va={:#x}", addr - sizeof(Word));
+            const auto saved = snap.cs_owner_at_save.find(addr);
+            if (saved != snap.cs_owner_at_save.end() && saved->second == cs) {
+                unlinked_debug.erase(cs);
+            } else {
+                // A new ProcessHeap CS survives the load, including its debug node.
+                const auto* module = find_module(mods, addr);
+                const bool in_ntdll = module && module->filename == L"ntdll.dll";
+                detach = !in_ntdll && (!cs || replaced(cs));
+            }
+        }
+        if (!detach) kept.push_back({addr, links[0], links[1]});
         previous = addr;
         addr = links[0];
-        if (addr == start) {
-            if (previous != tail || !saw_ntdll) return fail(ERROR_INVALID_DATA, "CS ring va={:#x}", head);
-            std::vector<RingEntry> kept;
-            kept.reserve(ring.size());
-            for (const auto& e : ring) {
-                if (e.detach) {
-                    // A surviving critical section must not unlink its detached debug node a second time.
-                    const Word cs_ptr = e.cs;
-                    if (cs_ptr) {
-                        const auto* cm = find_module(mods, cs_ptr);
-                        if ((cm && cm->is_windows_sys) || snap.in_sys_heap(cs_ptr)) {
-                            const Word no_dbg = static_cast<Word>(~Word(0));
-                            FlsNode clear_dbg{static_cast<std::uintptr_t>(cs_ptr),
-                                              std::vector<std::uint8_t>(sizeof(Word))};
-                            std::memcpy(clear_dbg.bytes.data(), &no_dbg, sizeof(Word));
-                            nodes.push_back(std::move(clear_dbg));
-                        }
-                    }
-                } else {
-                    kept.push_back(e);
-                }
-            }
-            if (kept.empty()) return fail(ERROR_INVALID_DATA, "CS ring empty va={:#x}", head);
-            const std::size_t k = kept.size();
-            for (std::size_t idx = 0; idx < k; ++idx) {
-                const Word new_flink = kept[(idx + 1) % k].addr;
-                const Word new_blink = kept[(idx + k - 1) % k].addr;
-                if (!kept[idx].in_ntdll || new_flink != kept[idx].orig_flink || new_blink != kept[idx].orig_blink) {
-                    Word out_links[2] = {new_flink, new_blink};
-                    FlsNode fn{static_cast<std::uintptr_t>(kept[idx].addr),
-                               std::vector<std::uint8_t>(sizeof(out_links))};
-                    std::memcpy(fn.bytes.data(), out_links, sizeof(out_links));
-                    nodes.push_back(std::move(fn));
-                }
-            }
-            return true;
+        if (addr != start) continue;
+        if (previous != tail) return fail(ERROR_INVALID_DATA, "CS ring va={:#x}", head);
+        for (std::size_t i = 0; i < kept.size(); ++i) {
+            const auto& node = kept[i];
+            const Word updated[]{kept[(i + 1) % kept.size()].addr, kept[(i + kept.size() - 1) % kept.size()].addr};
+            if (node.flink == updated[0] && node.blink == updated[1] && !replaced(node.addr)) continue;
+            CsPatch patch{node.addr, std::vector<std::uint8_t>(sizeof(updated))};
+            std::memcpy(patch.bytes.data(), updated, sizeof(updated));
+            patches.push_back(std::move(patch));
         }
+        return true;
     }
     return fail(ERROR_INVALID_DATA, "CS ring limit va={:#x}", addr);
 }
 
-bool restore_fls_node(HANDLE proc, const FlsNode& node, LoadError fail) {
+bool restore_cs_patch(HANDLE proc, const CsPatch& node, LoadError fail) {
     void* ptr = reinterpret_cast<void*>(node.address);
     const auto size = node.bytes.size();
     MEMORY_BASIC_INFORMATION mbi{};
@@ -715,213 +984,540 @@ bool restore_fls_node(HANDLE proc, const FlsNode& node, LoadError fail) {
     return wrote != FALSE;
 }
 
-bool clear_cs_debug_slist(HANDLE proc, std::uintptr_t address, bool wow64, LoadError fail) {
-    const auto size = wow64 ? sizeof(std::uint64_t) : sizeof(SLIST_HEADER);
-    FlsNode node{address, std::vector<std::uint8_t>(size)};
-    if (!ReadProcessMemory(proc, reinterpret_cast<void*>(address), node.bytes.data(), size, nullptr))
-        return fail(GetLastError(), "ReadProcessMemory(CS debug list) va={:#x} bytes={}", address, size);
-    if (wow64) {
-        // WOW64 ntdll uses a side lock. Next and Depth precede the untouched CpuId word.
-        std::fill_n(node.bytes.begin(), sizeof(std::uint32_t) + sizeof(std::uint16_t), std::uint8_t{});
-    } else {
-        SLIST_HEADER header;
-        std::memcpy(&header, node.bytes.data(), sizeof(header));
-        header.HeaderX64.Depth = 0;
-        header.HeaderX64.Sequence += 2;  // Match the generation advance of a native push.
-        header.HeaderX64.NextEntry = 0;
-        std::memcpy(node.bytes.data(), &header, sizeof(header));
+std::vector<MEMORY_BASIC_INFORMATION> capture_memory_map(HANDLE proc) {
+    std::vector<MEMORY_BASIC_INFORMATION> regions;
+    std::uintptr_t address{};
+    MEMORY_BASIC_INFORMATION mbi{};
+    while (VirtualQueryEx(proc, reinterpret_cast<void*>(address), &mbi, sizeof(mbi)) == sizeof(mbi)) {
+        regions.push_back(mbi);
+        const auto next = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (next <= address) break;
+        address = next;
     }
-    return restore_fls_node(proc, node, fail);
+    return regions;
 }
 
-bool load_snapshot(HANDLE proc, DWORD pid, const Snapshot& snap, std::string& first_error) {
-    const LoadError fail{&first_error};
-    SuspendedThreads threads;
-    OsMemory os;
-    if (!threads.suspend(pid, fail) || !collect_os_memory(proc, threads, snap.target_is_wow64, os, fail))
-        return false;
-    auto& suspended = threads.handles;
-    os.alloc_bases.insert(snap.sys_heap_base);
+const MEMORY_BASIC_INFORMATION* find_memory_region(
+    const std::vector<MEMORY_BASIC_INFORMATION>& regions, std::uintptr_t address) {
+    const auto it = std::upper_bound(regions.begin(), regions.end(), address,
+        [](std::uintptr_t value, const MEMORY_BASIC_INFORMATION& mbi) {
+            return value < reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+        });
+    if (it == regions.begin()) return nullptr;
+    const auto& mbi = *std::prev(it);
+    const auto base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+    return address < base + mbi.RegionSize ? &mbi : nullptr;
+}
 
-    std::set<std::uintptr_t> live_sys_stacks;
+bool span_is_free(const std::vector<MEMORY_BASIC_INFORMATION>& regions,
+                  std::uintptr_t base, std::size_t size) {
+    const auto end = base + size;
+    for (auto address = base; address < end;) {
+        const auto* mbi = find_memory_region(regions, address);
+        if (!mbi || mbi->State != MEM_FREE) return false;
+        address = std::min(end, reinterpret_cast<std::uintptr_t>(mbi->BaseAddress) + mbi->RegionSize);
+    }
+    return true;
+}
+
+struct UndoEntry {
+    enum class Kind { release, decommit, protect } kind{};
+    std::uintptr_t base{};
+    std::size_t size{};
+    DWORD old_protect{};
+};
+
+void undo_preflight(HANDLE proc, const std::vector<UndoEntry>& undo) {
+    for (auto it = undo.rbegin(); it != undo.rend(); ++it) {
+        if (it->kind == UndoEntry::Kind::protect) {
+            DWORD ignored{};
+            VirtualProtectEx(proc, reinterpret_cast<void*>(it->base), it->size, it->old_protect, &ignored);
+        } else if (it->kind == UndoEntry::Kind::decommit) {
+            VirtualFreeEx(proc, reinterpret_cast<void*>(it->base), it->size, MEM_DECOMMIT);
+        } else {
+            VirtualFreeEx(proc, reinterpret_cast<void*>(it->base), 0, MEM_RELEASE);
+        }
+    }
+}
+
+using AllocEntries = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+
+void compact_alloc_entries(SavestateSharedState* shared, AllocEntries entries = {}) {
+    for (const auto& entry : shared->alloc_entries) {
+        const auto base = static_cast<std::uint64_t>(
+            _InterlockedCompareExchange64(const_cast<volatile LONG64*>(&entry.base), 0, 0));
+        if (base > 1) entries.emplace_back(base, entry.size);
+    }
+    std::memset(shared->alloc_entries, 0, sizeof(shared->alloc_entries));
+    InterlockedExchange(&shared->alloc_live_count, 0);
+    for (const auto& [base, size] : entries) alloc_track_insert(shared, base, size);
+}
+
+struct DomainRecord {
+    DWORD tid;
+    ThreadDomain domain;
+    LONG parked;
+};
+
+void compact_thread_domains(SavestateSharedState* shared, const SuspendedThreads& suspended,
+                            std::vector<DomainRecord> entries = {}) {
+    for (const auto& entry : shared->thread_domains) {
+        const auto tid = static_cast<DWORD>(InterlockedCompareExchange(
+            const_cast<volatile LONG*>(&entry.tid), 0, 0));
+        if (!tid || !suspended.handles.contains(tid)) continue;
+        const auto domain = static_cast<ThreadDomain>(InterlockedCompareExchange(
+            const_cast<volatile LONG*>(&entry.domain), 0, 0));
+        if (domain != ThreadDomain::unknown)
+            entries.push_back({tid, domain, InterlockedCompareExchange(const_cast<volatile LONG*>(&entry.parked), 0, 0)});
+    }
+    std::memset(shared->thread_domains, 0, sizeof(shared->thread_domains));
+    for (const auto& [tid, domain, parked] : entries) {
+        thread_domain_set(shared, tid, domain);
+        if (parked) thread_domain_set_parked(shared, tid, parked);
+    }
+}
+
+bool same_thread(const SavedThread& saved, HANDLE live, NtQueryInformationThreadFn query) {
+    using CompareHandles = BOOL (WINAPI*)(HANDLE, HANDLE);
+    static const auto compare = std::bit_cast<CompareHandles>(
+        GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "CompareObjectHandles"));
+    if (compare) return compare(saved.handle.get(), live) != FALSE;
+    FILETIME created{}, original{}, exited{}, kernel{}, user{};
+    std::uintptr_t start{};
+    return GetThreadTimes(saved.handle.get(), &original, &exited, &kernel, &user) &&
+           GetThreadTimes(live, &created, &exited, &kernel, &user) &&
+           CompareFileTime(&created, &original) == 0 &&
+           query(live, 9, &start, sizeof(start), nullptr) == 0 && start == saved.start_addr;
+}
+
+bool load_snapshot(HANDLE proc, DWORD pid, std::size_t slot, const Snapshot& snap,
+                   SavestateSharedState* shared, SuspendedThreads& suspended,
+                   const std::vector<ModuleRange>& mods, std::string& first_error,
+                   ErrorCode& error, bool& commit_started) {
+    const LoadError fail{&first_error};
+    error = ErrorCode::savestate_failed;
+    const auto health_error = check_health_gate(shared);
+    if (health_error != ErrorCode::ok) {
+        error = health_error;
+        first_error = health_detail(shared);
+        return false;
+    }
+    if (!all_saved_dibs_alive(shared, snap.dibs)) {
+        error = ErrorCode::savestate_dib_changed;
+        first_error = "required GDI DIB/DC handle missing from live ledger";
+        return false;
+    }
+
+    const auto& memory = suspended.memory;
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    auto q_thr = std::bit_cast<NtQueryInformationThreadFn>(GetProcAddress(ntdll, "NtQueryInformationThread"));
-    auto mods = enum_modules(proc);
-    if (mods.empty()) return fail(GetLastError(), "enum_modules pid={}", pid);
-    std::set<DWORD> system_threads;
-    for (const auto& [tid, th] : suspended) {
-        std::uintptr_t start_addr = 0;
-        if (q_thr(th, 9, &start_addr, sizeof(start_addr), nullptr) != 0) continue;
-        const auto* m = find_module(mods, start_addr);
-        if (m && m->is_windows_sys) {
-            system_threads.insert(tid);
-            collect_thread_stack_bases(proc, th, snap.target_is_wow64, live_sys_stacks);
+    const auto q_thr = std::bit_cast<NtQueryInformationThreadFn>(GetProcAddress(ntdll, "NtQueryInformationThread"));
+    for (const auto& st : snap.threads) {
+        const auto live = suspended.handles.find(st.tid);
+        if (live == suspended.handles.end() || !same_thread(st, live->second, q_thr) ||
+            classify_thread(shared, st.tid, live->second, mods, q_thr) != ThreadDomain::rollback)
+            return fail(ERROR_NOT_FOUND, "rollback thread exited/changed tid={}", st.tid);
+        if (!memory.target_tebs.contains(st.tid))
+            return fail(ERROR_NOT_FOUND, "rollback TEB missing tid={}", st.tid);
+    }
+    for (const auto& [tid, thread] : suspended.handles) {
+        if (classify_thread(shared, tid, thread, mods, q_thr) == ThreadDomain::rollback &&
+            std::none_of(snap.threads.begin(), snap.threads.end(), [tid](const SavedThread& st) {
+                return st.tid == tid;
+            })) return fail(ERROR_INVALID_DATA, "new rollback thread tid={}", tid);
+    }
+
+    const auto memory_map = capture_memory_map(proc);
+    if (memory_map.empty()) return fail(GetLastError(), "VirtualQueryEx memory map pid={}", pid);
+    const auto skip_region = [&](const SavedRegion& reg) {
+        if (memory.os_bases.contains(reg.alloc_base) || is_kernel_shared_va(reg.base)) return true;
+        if (reg.type == MEM_IMAGE) {
+            const auto* module = find_module(mods, reg.base);
+            return module && (module->is_windows_sys || is_hook_module(module));
+        }
+        return false;
+    };
+
+    std::size_t range_count{};
+    for (const auto& reg : snap.regions) {
+        if (skip_region(reg)) continue;
+        const auto end = reg.base + reg.size;
+        for (auto address = reg.base; address < end;) {
+            const auto* mbi = find_memory_region(memory_map, address);
+            if (!mbi) {
+                error = ErrorCode::savestate_va_conflict;
+                first_error = std::format("saved range has no live MBI va={:#x}", address);
+                return false;
+            }
+            if (mbi->Protect & PAGE_GUARD) {
+                error = ErrorCode::savestate_va_conflict;
+                first_error = std::format("refusing to overwrite PAGE_GUARD va={:#x}", address);
+                return false;
+            }
+            ++range_count;
+            const auto live_end = reinterpret_cast<std::uintptr_t>(mbi->BaseAddress) + mbi->RegionSize;
+            const auto next = std::min(end, live_end);
+            const auto live_alloc_base = reinterpret_cast<std::uintptr_t>(mbi->AllocationBase);
+            bool acceptable{};
+            if (reg.type == MEM_PRIVATE) {
+                acceptable = mbi->State == MEM_FREE ||
+                    (mbi->Type == MEM_PRIVATE && live_alloc_base == reg.alloc_base);
+            } else if (reg.type == MEM_IMAGE) {
+                const auto* module = find_module(mods, address);
+                acceptable = mbi->Type == MEM_IMAGE && live_alloc_base == reg.alloc_base &&
+                    module && !module->is_windows_sys && module->base == reg.alloc_base;
+            }
+            if (!acceptable) {
+                error = ErrorCode::savestate_va_conflict;
+                first_error = std::format(
+                    "saved VA conflict va={:#x} bytes={} state={:#x} type={:#x} allocation={:#x} saved_allocation={:#x}",
+                    address, next - address, mbi->State, mbi->Type, live_alloc_base, reg.alloc_base);
+                return false;
+            }
+            address = next;
         }
     }
 
-    std::vector<std::uint8_t> cur_buf;
-    SYSTEM_INFO sys{};
-    GetSystemInfo(&sys);
-    const std::uintptr_t mask = sys.dwAllocationGranularity - 1;
+    // Never release a heap still registered with the target's heap manager.
+    const auto live_heap_count = std::clamp<LONG>(
+        InterlockedCompareExchange(&shared->live_heap_count, 0, 0), 0,
+        static_cast<LONG>(std::size(shared->live_heaps)));
+    const std::set<std::uintptr_t> live_heaps(shared->live_heaps, shared->live_heaps + live_heap_count);
+    std::map<std::uintptr_t, PinEntry*> reclamation;
+    for (const auto base : memory.owned_private_bases) {
+        if (snap.priv_alloc_spans.contains(base) || memory.rollback_stacks.contains(base) ||
+            live_heaps.contains(base)) continue;
+        const auto* mbi = find_memory_region(memory_map, base);
+        if (!mbi || mbi->Type != MEM_PRIVATE || reinterpret_cast<std::uintptr_t>(mbi->AllocationBase) != base) continue;
+        auto* pin = pin_table_find(shared, base);
+        reclamation.emplace(base, pin && (pin->slot_mask & ~(1U << slot)) ? pin : nullptr);
+    }
 
-    std::vector<FlsNode> fls, fls_teb_clears;
-    const bool captured = snap.target_is_wow64
-        ? capture_fls<std::uint32_t>(proc, os, snap, mods, fls, fls_teb_clears, fail)
-        : capture_fls<std::uint64_t>(proc, os, snap, mods, fls, fls_teb_clears, fail);
-    if (!captured) return false;
+    // ProcessHeap, its FLS ring and ntdll's free debug nodes remain live.
+    const auto replaced = [&](std::uintptr_t address) {
+        const auto* mbi = find_memory_region(memory_map, address);
+        if (!mbi) return false;
+        if (mbi->Type == MEM_IMAGE) {
+            return is_rollback_image(mods, address) && std::ranges::any_of(snap.regions, [&](const auto& region) {
+                return region.type == MEM_IMAGE && address - region.base < region.size;
+            });
+        }
+        const auto base = reinterpret_cast<std::uintptr_t>(mbi->AllocationBase);
+        return mbi->Type == MEM_PRIVATE && !memory.os_bases.contains(base) &&
+               (snap.priv_alloc_spans.contains(base) || reclamation.contains(base));
+    };
     const auto ntdll_base = target_ntdll_base(mods, snap.target_is_wow64);
     if (!ntdll_base) return fail(ERROR_MOD_NOT_FOUND, "target_ntdll_base pid={}", pid);
     const auto cs_head = ntdll_base + snap.cs_list_rva;
-    std::vector<FlsNode> cs_nodes;
+    std::vector<CsPatch> cs_nodes;
     std::map<std::uintptr_t, std::uintptr_t> unlinked_debug;
     const bool captured_cs = snap.target_is_wow64
-        ? capture_cs_list<std::uint32_t>(proc, snap, mods, cs_head, cs_nodes, unlinked_debug, fail)
-        : capture_cs_list<std::uint64_t>(proc, snap, mods, cs_head, cs_nodes, unlinked_debug, fail);
+        ? capture_cs_list<std::uint32_t>(proc, snap, mods, cs_head, replaced, cs_nodes, unlinked_debug, fail)
+        : capture_cs_list<std::uint64_t>(proc, snap, mods, cs_head, replaced, cs_nodes, unlinked_debug, fail);
     if (!captured_cs) return false;
-    // Discard cached nodes before overwriting their heap storage. All target threads are suspended.
-    if (!clear_cs_debug_slist(proc, ntdll_base + snap.cs_debug_slist_rva, snap.target_is_wow64, fail)) return false;
-    for (const auto& reg : snap.regions) {
-        if (os.alloc_bases.count(reg.alloc_base)) continue;
-        const auto end = reg.base + reg.size;
-        for (auto cur = reg.base; cur < end;) {
-            MEMORY_BASIC_INFORMATION mbi{};
-            auto addr = reinterpret_cast<void*>(cur);
-            if (!VirtualQueryEx(proc, addr, &mbi, sizeof(mbi))) {
-                fail(GetLastError(), "VirtualQueryEx va={:#x} bytes={}", cur, end - cur);
-                break;
-            }
-            const auto memory_failure = [&](DWORD error, const char* op, std::uintptr_t va, std::size_t bytes) {
-                fail(error, "{} va={:#x} bytes={} state={:#x} type={:#x} protect={:#x} saved_protect={:#x}",
-                     op, va, bytes, mbi.State, mbi.Type, mbi.Protect, reg.protect);
-            };
-            const auto live_end = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-            const auto next = std::min(end, live_end);
-            const auto len = next - cur;
-            const auto base = cur;
-            cur = next;
 
-            const auto ab = reinterpret_cast<std::uintptr_t>(mbi.AllocationBase);
-            if (os.alloc_bases.count(ab) || snap.in_sys_heap(base)) continue;
-            if (mbi.Type == MEM_IMAGE) {
-                const auto* image = find_module(mods, base);
-                if (image && image->is_windows_sys) continue;
-            }
-            if (reg.type == MEM_PRIVATE && live_sys_stacks.contains(ab)) continue;
-            if (mbi.State == MEM_FREE) {
+    struct PreparedRange {
+        std::uintptr_t base{};
+        std::size_t size{};
+        const SavedRegion* saved{};
+        std::size_t saved_offset{};
+    };
+    std::vector<PreparedRange> prepared;
+    std::vector<UndoEntry> undo;
+    prepared.reserve(range_count);
+    undo.reserve(range_count * 2);  // at most one reservation and one commit/protection change
+    struct PreflightGuard {
+        HANDLE process;
+        const std::vector<UndoEntry>& changes;
+        const bool& committed;
+        ~PreflightGuard() { if (!committed) undo_preflight(process, changes); }
+    } guard{proc, undo, commit_started};
+    std::set<std::uintptr_t> reserved_allocations;
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> reserved_ranges;
+    SYSTEM_INFO system_info{};
+    GetSystemInfo(&system_info);
+    const auto allocation_mask = static_cast<std::uintptr_t>(system_info.dwAllocationGranularity - 1);
+    const auto range_reserved = [&](std::uintptr_t base, std::uintptr_t end) {
+        return std::any_of(reserved_ranges.begin(), reserved_ranges.end(), [&](const auto& range) {
+            return base >= range.first && end <= range.second;
+        });
+    };
+    const auto fail_preflight = [&](DWORD win_error, std::string message) {
+        if (first_error.empty()) first_error = std::format("{} err={}", message, win_error);
+        error = ErrorCode::savestate_va_conflict;
+        return false;
+    };
+
+    std::vector<std::uint8_t> ro_check;
+    for (const auto& reg : snap.regions) {
+        if (skip_region(reg)) continue;
+        const auto end = reg.base + reg.size;
+        for (auto address = reg.base; address < end;) {
+            const auto* mbi = find_memory_region(memory_map, address);
+            const auto live_end = reinterpret_cast<std::uintptr_t>(mbi->BaseAddress) + mbi->RegionSize;
+            const auto next = std::min(end, live_end);
+            const auto size = next - address;
+            if (mbi->State == MEM_FREE) {
                 const auto span = snap.priv_alloc_spans.find(reg.alloc_base);
-                void* reservation = nullptr;
-                if (reg.type == MEM_PRIVATE && span != snap.priv_alloc_spans.end() &&
-                    !(reg.alloc_base & mask)) {
-                    reservation = VirtualAllocEx(proc, reinterpret_cast<void*>(reg.alloc_base),
-                                                 span->second, MEM_RESERVE, PAGE_NOACCESS);
+                if (span != snap.priv_alloc_spans.end() &&
+                    !reserved_allocations.contains(reg.alloc_base) &&
+                    span_is_free(memory_map, reg.alloc_base, span->second)) {
+                    if (!VirtualAllocEx(proc, reinterpret_cast<void*>(reg.alloc_base), span->second,
+                                        MEM_RESERVE, PAGE_NOACCESS))
+                        return fail_preflight(GetLastError(), std::format(
+                            "VirtualAllocEx reserve va={:#x} bytes={}", reg.alloc_base, span->second));
+                    undo.push_back({UndoEntry::Kind::release, reg.alloc_base, span->second, 0});
+                    reserved_allocations.insert(reg.alloc_base);
+                    reserved_ranges.emplace_back(reg.alloc_base, reg.alloc_base + span->second);
+                } else if (!range_reserved(address, next)) {
+                    const auto reserve_base = address & ~allocation_mask;
+                    const auto reserve_end = (next + allocation_mask) & ~allocation_mask;
+                    const auto reserve_size = reserve_end - reserve_base;
+                    if (!span_is_free(memory_map, reserve_base, reserve_size))
+                        return fail_preflight(ERROR_INVALID_ADDRESS, std::format(
+                            "cannot reserve free sub-range va={:#x} bytes={}", reserve_base, reserve_size));
+                    if (!VirtualAllocEx(proc, reinterpret_cast<void*>(reserve_base), reserve_size,
+                                        MEM_RESERVE, PAGE_NOACCESS))
+                        return fail_preflight(GetLastError(), std::format(
+                            "VirtualAllocEx reserve va={:#x} bytes={}", reserve_base, reserve_size));
+                    undo.push_back({UndoEntry::Kind::release, reserve_base, reserve_size, 0});
+                    reserved_ranges.emplace_back(reserve_base, reserve_end);
                 }
-                if (!reservation) {
-                    const auto start = base & ~mask;
-                    const auto stop = std::min(live_end, (next + mask) & ~mask);
-                    reservation = VirtualAllocEx(proc, reinterpret_cast<void*>(start), stop - start,
-                                                 MEM_RESERVE, PAGE_NOACCESS);
-                    if (!reservation) {
-                        memory_failure(GetLastError(), "VirtualAllocEx(reserve)", start, stop - start);
-                        // A live prefix can block the free tail of one granule.
-                        if (base != start) cur = std::min(next, start + mask + 1);
+            }
+            if (mbi->State != MEM_COMMIT) {
+                if (!VirtualAllocEx(proc, reinterpret_cast<void*>(address), size, MEM_COMMIT, PAGE_READWRITE))
+                    return fail_preflight(GetLastError(), std::format(
+                        "VirtualAllocEx commit va={:#x} bytes={}", address, size));
+                undo.push_back({UndoEntry::Kind::decommit, address, size, 0});
+            } else if (!is_writable_protect(mbi->Protect)) {
+                // Skip VirtualProtectEx on unchanged read-only / executable pages (e.g. JIT code,
+                // kernel-protected read-only mappings) to avoid unnecessary TLB shootdowns and errors.
+                if (mbi->Protect == reg.protect) {
+                    ro_check.resize(size);
+                    SIZE_T read{};
+                    const auto* saved_ptr = reg.data.data() + (address - reg.base);
+                    if (ReadProcessMemory(proc, reinterpret_cast<void*>(address), ro_check.data(), size, &read) &&
+                        read == size && std::memcmp(ro_check.data(), saved_ptr, size) == 0) {
+                        address = next;
                         continue;
                     }
                 }
+                DWORD old_protect{};
+                if (!VirtualProtectEx(proc, reinterpret_cast<void*>(address), size, PAGE_READWRITE, &old_protect))
+                    return fail_preflight(GetLastError(), std::format(
+                        "VirtualProtectEx preflight va={:#x} bytes={} protect={:#x}",
+                        address, size, mbi->Protect));
+                undo.push_back({UndoEntry::Kind::protect, address, size, old_protect});
             }
-            DWORD protect = mbi.Protect;
-            if (mbi.State != MEM_COMMIT) {
-                if (!VirtualAllocEx(proc, addr, len, MEM_COMMIT, PAGE_READWRITE)) {
-                    memory_failure(GetLastError(), "VirtualAllocEx(commit)", base, len);
-                    continue;
-                }
-                protect = PAGE_READWRITE;
-            }
-            cur_buf.resize(len);
-            SIZE_T read = 0;
-            bool readable = is_readable_private_protect(protect) &&
-                ReadProcessMemory(proc, addr, cur_buf.data(), len, &read) && read == len;
-            const auto* saved = reg.data.data() + (base - reg.base);
-            const bool dirty = !readable || std::memcmp(cur_buf.data(), saved, len) != 0;
-            DWORD old = 0;
-            if (dirty && !is_writable_protect(protect)) {
-                if (!VirtualProtectEx(proc, addr, len, PAGE_READWRITE, &old)) {
-                    memory_failure(GetLastError(), "VirtualProtectEx(write)", base, len);
-                    continue;
-                }
-                protect = PAGE_READWRITE;
-                if (!readable)
-                    readable = ReadProcessMemory(proc, addr, cur_buf.data(), len, &read) && read == len;
-            }
-            bool wrote = false;
-            for (std::size_t off = 0; dirty && off < len; off += 0x1000) {
-                const auto chunk = std::min<std::size_t>(0x1000, len - off);
-                if (readable && std::memcmp(cur_buf.data() + off, saved + off, chunk) == 0) continue;
-                SIZE_T written = 0;
-                const BOOL success = WriteProcessMemory(proc, reinterpret_cast<void*>(base + off), saved + off, chunk, &written);
-                if (!success || written != chunk)
-                    memory_failure(success ? ERROR_PARTIAL_COPY : GetLastError(), "WriteProcessMemory", base + off, chunk);
-                wrote |= written != 0;
-            }
-            // A restored CS can outlive its saved debug node. Only clear the
-            // saved pointer in bytes actually selected for rollback.
-            const auto width = snap.target_is_wow64 ? sizeof(std::uint32_t) : sizeof(std::uint64_t);
-            for (auto it = unlinked_debug.lower_bound(base); it != unlinked_debug.end() && it->first < next; ++it) {
-                const auto [cs, debug] = *it;
-                if (next - cs >= width && std::memcmp(saved + (cs - base), &debug, width) == 0) {
-                    restore_fls_node(proc, {cs, std::vector<std::uint8_t>(width, 0xff)}, fail);
-                }
-            }
-            if (protect != reg.protect && !VirtualProtectEx(proc, addr, len, reg.protect, &old))
-                memory_failure(GetLastError(), "VirtualProtectEx(restore)", base, len);
-            if (wrote && is_exec_protect(reg.protect) && !FlushInstructionCache(proc, addr, len))
-                memory_failure(GetLastError(), "FlushInstructionCache", base, len);
+            prepared.push_back({address, size, &reg, address - reg.base});
+            address = next;
         }
     }
-    for (const auto& node : fls) restore_fls_node(proc, node, fail);
-    for (const auto& node : fls_teb_clears) restore_fls_node(proc, node, fail);
-    for (const auto& node : cs_nodes) restore_fls_node(proc, node, fail);
 
-    // A worker may retain live pointers in non-control registers even when IP and SP match.
+    std::size_t max_range{};
+    for (const auto& range : prepared) max_range = std::max(max_range, range.size);
+    auto current = std::move(ro_check);
+    current.resize(max_range);
+    AllocEntries alloc_entries;
+    alloc_entries.reserve(alloc_track_capacity);
+    std::vector<DomainRecord> domains;
+    domains.reserve(suspended.handles.size());
+    const auto width = snap.target_is_wow64 ? sizeof(std::uint32_t) : sizeof(std::uint64_t);
+    CsPatch no_debug{0, std::vector<std::uint8_t>(width, 0xff)};
+
+    commit_started = true;
+    for (const auto& range : prepared) {
+        SIZE_T read{};
+        if (!ReadProcessMemory(proc, reinterpret_cast<void*>(range.base), current.data(), range.size, &read) ||
+            read != range.size) {
+            fail(GetLastError(), "ReadProcessMemory commit va={:#x} bytes={}", range.base, range.size);
+            continue;
+        }
+        const auto* saved = range.saved->data.data() + range.saved_offset;
+        bool wrote{};
+        for (std::size_t offset = 0; offset < range.size; offset += 0x1000) {
+            const auto chunk = std::min<std::size_t>(0x1000, range.size - offset);
+            if (std::memcmp(current.data() + offset, saved + offset, chunk) == 0) continue;
+            SIZE_T written{};
+            const BOOL success = WriteProcessMemory(proc, reinterpret_cast<void*>(range.base + offset),
+                                                     saved + offset, chunk, &written);
+            if (!success || written != chunk)
+                fail(success ? ERROR_PARTIAL_COPY : GetLastError(),
+                     "WriteProcessMemory va={:#x} bytes={}", range.base + offset, chunk);
+            wrote |= written != 0;
+        }
+        const auto range_end = range.base + range.size;
+        for (auto it = unlinked_debug.lower_bound(range.base);
+             it != unlinked_debug.end() && it->first < range_end; ++it) {
+            const auto [cs, debug] = *it;
+            if (range_end - cs >= width &&
+                std::memcmp(saved + (cs - range.base), &debug, width) == 0) {
+                no_debug.address = cs;
+                restore_cs_patch(proc, no_debug, fail);
+            }
+        }
+        DWORD ignored{};
+        if (!VirtualProtectEx(proc, reinterpret_cast<void*>(range.base), range.size,
+                              range.saved->protect, &ignored))
+            fail(GetLastError(), "VirtualProtectEx restore va={:#x} bytes={} protect={:#x}",
+                 range.base, range.size, range.saved->protect);
+        if (wrote && is_exec_protect(range.saved->protect) &&
+            !FlushInstructionCache(proc, reinterpret_cast<void*>(range.base), range.size))
+            fail(GetLastError(), "FlushInstructionCache va={:#x} bytes={}", range.base, range.size);
+    }
+    for (const auto& node : cs_nodes) restore_cs_patch(proc, node, fail);
+
     for (const auto& st : snap.threads) {
-        auto it = suspended.find(st.tid);
-        if (it == suspended.end() || system_threads.contains(st.tid)) continue;
-        if (!(st.is_wow64 ? Wow64SetThreadContext(it->second, &st.wow_ctx)
-                          : SetThreadContext(it->second, &st.ctx64)))
+        const auto teb = memory.target_tebs.at(st.tid);
+        const auto write_field = [&](std::uintptr_t offset, std::uint32_t value) {
+            if (!WriteProcessMemory(proc, reinterpret_cast<void*>(teb + offset), &value, sizeof(value), nullptr))
+                fail(GetLastError(), "write rollback TEB tid={} va={:#x}", st.tid, teb + offset);
+        };
+        if (st.is_wow64) write_field(0, st.exception_list);
+        write_field(st.is_wow64 ? 0x034 : 0x068, st.last_error);
+        write_field(st.is_wow64 ? 0xbf4 : 0x1250, st.last_status);
+        const HANDLE thread = suspended.handles.at(st.tid);
+        if (!(st.is_wow64 ? Wow64SetThreadContext(thread, &st.wow_ctx)
+                          : SetThreadContext(thread, &st.ctx64)))
             fail(GetLastError(), "{} tid={}", st.is_wow64 ? "Wow64SetThreadContext" : "SetThreadContext", st.tid);
     }
     restore_file_positions(proc, snap);
-    if (!first_error.empty()) return false;
+
+    for (const auto& [base, pin] : reclamation) {
+        if (pin) {
+            if (!VirtualFreeEx(proc, reinterpret_cast<void*>(base), 0, MEM_DECOMMIT))
+                fail(GetLastError(), "VirtualFreeEx decommit orphan va={:#x}", base);
+            else InterlockedExchange(&pin->state, pin_state_parked);
+        } else if (!VirtualFreeEx(proc, reinterpret_cast<void*>(base), 0, MEM_RELEASE)) {
+            fail(GetLastError(), "VirtualFreeEx release orphan va={:#x}", base);
+        } else {
+            alloc_track_erase(shared, base);
+        }
+    }
+    for (const auto& [base, _] : snap.priv_alloc_spans) {
+        if (auto* pin = pin_table_find(shared, base)) InterlockedExchange(&pin->state, pin_state_live);
+    }
+    // Restore DIB delete_state to match the loaded snapshot: saved handles become live again,
+    // post-save handles are deferred if pinned by another slot or reclaimed if unreferenced.
+    const auto loaded_slot_bit = static_cast<LONG>(1U << slot);
+    for (auto& entry : shared->dib_entries) {
+        const auto hbitmap = static_cast<std::uint64_t>(
+            _InterlockedCompareExchange64(&entry.hbitmap, 0, 0));
+        if (!hbitmap) continue;
+        const bool in_loaded = std::any_of(snap.dibs.begin(), snap.dibs.end(), [&](const DibSnapshot& d) {
+            return d.hbitmap == hbitmap && d.kind == entry.kind;
+        });
+        if (in_loaded) {
+            InterlockedExchange(&entry.delete_state, dib_delete_live);
+        } else {
+            const LONG other_pins = InterlockedCompareExchange(&entry.slot_mask, 0, 0) & ~loaded_slot_bit;
+            InterlockedExchange(&entry.delete_state, other_pins ? dib_delete_deferred : dib_delete_reclaim);
+        }
+    }
+    compact_alloc_entries(shared, std::move(alloc_entries));
+    compact_thread_domains(shared, suspended, std::move(domains));
+
     const DWORD wait = WaitForSingleObject(proc, 0);
-    if (wait == WAIT_FAILED) return fail(GetLastError(), "WaitForSingleObject pid={}", pid);
-    return wait == WAIT_TIMEOUT || fail(ERROR_PROCESS_ABORTED, "process exited pid={}", pid);
+    if (wait == WAIT_FAILED) fail(GetLastError(), "WaitForSingleObject pid={}", pid);
+    else if (wait != WAIT_TIMEOUT) fail(ERROR_PROCESS_ABORTED, "process exited pid={}", pid);
+    if (!first_error.empty()) {
+        error = ErrorCode::savestate_commit_failed;
+        return false;
+    }
+    error = ErrorCode::ok;
+    return true;
 }
 } // namespace
 
 struct SnapshotEngine::Session {
     DWORD pid{};
-    UniqueHandle process, request, parked, go, mapping;
-    PinnedVaTable* pinned{};
+    UniqueHandle process, request, parked, ev_park_wake, present_gate_go, mapping;
+    SavestateSharedState* shared{};
     std::array<std::unique_ptr<Snapshot>, slot_count> slots{};
+    std::unique_ptr<SuspendedThreads> held_suspended;
+    bool commit_failed{};
 
     ~Session() {
-        if (pinned) {
-            InterlockedExchange(&pinned->count, 0);
-            UnmapViewOfFile(pinned);
+        if (commit_failed && held_suspended) held_suspended->abandon();
+        if (shared) {
+            UnmapViewOfFile(shared);
         }
     }
 
-    // Compute the proposed union before replacing a slot. A failed save keeps its old pins.
-    bool publish_pinned_va(std::size_t index, const Snapshot* replacement) {
-        std::set<std::uintptr_t> bases;
+    bool publish_pin_entries(std::size_t index, const Snapshot* replacement, std::string& detail) {
+        struct PlannedPin {
+            std::uint64_t size{};
+            std::uint32_t slot_mask{};
+            std::uint32_t state{pin_state_live};
+        };
+        std::map<std::uintptr_t, PlannedPin> pins;
+        std::set<std::uintptr_t> newly_live;
         for (std::size_t i = 0; i < slots.size(); ++i) {
             const auto* snapshot = i == index ? replacement : slots[i].get();
-            if (snapshot)
-                for (const auto& span : snapshot->priv_alloc_spans) bases.insert(span.first);
+            if (!snapshot) continue;
+            const auto slot_bit = 1U << i;
+            for (const auto& [base, size] : snapshot->priv_alloc_spans) {
+                auto& pin = pins[base];
+                pin.size = size;
+                pin.slot_mask |= slot_bit;
+                if (i == index && replacement) newly_live.insert(base);
+            }
         }
-        if (bases.size() > pinned_va_capacity) return false;
-        InterlockedExchange(&pinned->count, 0);
-        std::copy(bases.begin(), bases.end(), pinned->bases);
-        InterlockedExchange(&pinned->count, static_cast<LONG>(bases.size()));
+        if (pins.size() > pin_table_capacity) {
+            shared_set_health_flag(shared, health_pin_table_full);
+            detail = "shared pin table capacity exceeded";
+            return false;
+        }
+
+        const LONG old_count = InterlockedCompareExchange(&shared->pin_count, 0, 0);
+        for (LONG i = 0; i < old_count; ++i) {
+            const auto base = static_cast<std::uintptr_t>(shared->pin_entries[i].base);
+            const auto found = pins.find(base);
+            if (found == pins.end()) {
+                if (InterlockedCompareExchange(&shared->pin_entries[i].state, 0, 0) == pin_state_parked) {
+                    if (VirtualFreeEx(process.get(), reinterpret_cast<void*>(base), 0, MEM_RELEASE)) {
+                        alloc_track_erase(shared, base);
+                    } else {
+                        log_line("savestate", std::format("parked pin release failed va={:#x} err={}",
+                                                           base, GetLastError()));
+                    }
+                }
+                continue;
+            }
+            if (newly_live.contains(base)) found->second.state = pin_state_live;
+            else if (InterlockedCompareExchange(&shared->pin_entries[i].state, 0, 0) == pin_state_parked)
+                found->second.state = pin_state_parked;
+        }
+
+        InterlockedExchange(&shared->pin_count, 0);
+        std::memset(shared->pin_entries, 0, sizeof(shared->pin_entries));
+        LONG output = 0;
+        for (const auto& [base, pin] : pins) {
+            auto& entry = shared->pin_entries[output++];
+            entry.base = base;
+            entry.size = pin.size;
+            entry.slot_mask = pin.slot_mask;
+            InterlockedExchange(&entry.state, static_cast<LONG>(pin.state));
+        }
+        InterlockedExchange(&shared->pin_count, output);
+
+        // Publish GDI DIB/DC pin masks across all occupied slots; mark unreferenced deferred handles for reclaim.
+        for (auto& entry : shared->dib_entries) {
+            const auto hbitmap = static_cast<std::uint64_t>(_InterlockedCompareExchange64(&entry.hbitmap, 0, 0));
+            if (!hbitmap) continue;
+            LONG mask = 0;
+            for (std::size_t i = 0; i < slots.size(); ++i) {
+                const auto* snapshot = i == index ? replacement : slots[i].get();
+                if (!snapshot) continue;
+                const bool used = std::any_of(snapshot->dibs.begin(), snapshot->dibs.end(), [&](const DibSnapshot& d) {
+                    return d.hbitmap == hbitmap && d.kind == entry.kind;
+                });
+                if (used) mask |= static_cast<LONG>(1U << i);
+            }
+            InterlockedExchange(&entry.slot_mask, mask);
+            if (mask == 0 && InterlockedCompareExchange(&entry.delete_state, 0, 0) == dib_delete_deferred) {
+                InterlockedExchange(&entry.delete_state, dib_delete_reclaim);
+            }
+        }
         return true;
     }
 };
@@ -929,12 +1525,14 @@ struct SnapshotEngine::Session {
 SnapshotEngine::SnapshotEngine() = default;
 SnapshotEngine::~SnapshotEngine() = default;
 
-bool SnapshotEngine::attach_session(std::uint32_t pid) {
+bool SnapshotEngine::attach_session(std::uint32_t pid, std::uint32_t main_tid) {
+    if (session_ && session_->commit_failed) return false;
     clear();
     auto session = std::make_unique<Session>();
     session->pid = pid;
     session->process.reset(OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION |
-                                       PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE | SYNCHRONIZE, FALSE, pid));
+                                       PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE | PROCESS_TERMINATE |
+                                       SYNCHRONIZE, FALSE, pid));
     if (!session->process.valid()) return false;
     PSECURITY_DESCRIPTOR descriptor{};
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -942,52 +1540,96 @@ bool SnapshotEngine::attach_session(std::uint32_t pid) {
     SECURITY_ATTRIBUTES sa{sizeof(sa), descriptor, FALSE};
     session->request.reset(CreateEventW(&sa, TRUE, FALSE, barrier_req_name(pid).c_str()));
     session->parked.reset(CreateEventW(&sa, FALSE, FALSE, barrier_parked_name(pid).c_str()));
-    session->go.reset(CreateEventW(&sa, TRUE, FALSE, barrier_go_name(pid).c_str()));
-    session->mapping.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0,
-                                              sizeof(PinnedVaTable), pinned_va_name(pid).c_str()));
+    session->ev_park_wake.reset(CreateEventW(&sa, TRUE, FALSE, barrier_park_wake_name(pid).c_str()));
+    session->present_gate_go.reset(CreateEventW(&sa, TRUE, TRUE, present_gate_go_name(pid).c_str()));
+    const HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0,
+                                             sizeof(SavestateSharedState), savestate_shared_name(pid).c_str());
+    const bool created_mapping = mapping && GetLastError() != ERROR_ALREADY_EXISTS;
+    session->mapping.reset(mapping);
     LocalFree(descriptor);
     if (!session->request.valid() || !session->parked.valid() ||
-        !session->go.valid() || !session->mapping.valid()) return false;
-    session->pinned = static_cast<PinnedVaTable*>(
-        MapViewOfFile(session->mapping.get(), FILE_MAP_WRITE, 0, 0, sizeof(PinnedVaTable)));
-    if (!session->pinned) return false;
-    InterlockedExchange(&session->pinned->count, 0);
+        !session->ev_park_wake.valid() || !session->present_gate_go.valid() || !session->mapping.valid()) return false;
+    session->shared = static_cast<SavestateSharedState*>(MapViewOfFile(
+        session->mapping.get(), FILE_MAP_WRITE, 0, 0, sizeof(SavestateSharedState)));
+    if (!session->shared) return false;
+    if (created_mapping) std::memset(session->shared, 0, sizeof(SavestateSharedState));
+    session->shared->version = savestate_shared_version;
+    session->shared->main_tid = main_tid;
+    if (main_tid) thread_domain_set(session->shared, main_tid, ThreadDomain::rollback);
     session_ = std::move(session);
     return true;
 }
 
-void SnapshotEngine::clear() { session_.reset(); }
+void SnapshotEngine::clear() {
+    if (session_ && session_->commit_failed) return;
+    session_.reset();
+}
 
-bool SnapshotEngine::park_barrier(std::uint32_t timeout_ms) {
-    if (!session_) return false;
-    ResetEvent(session_->go.get());
+bool SnapshotEngine::park_barrier(std::string& detail, std::uint32_t timeout_ms) {
+    if (!session_) {
+        detail = "park_barrier missing session";
+        return false;
+    }
+    InterlockedExchange(&session_->shared->park_result, 0);
+    InterlockedExchange(&session_->shared->park_threads, 0);
+    ResetEvent(session_->ev_park_wake.get());
     ResetEvent(session_->parked.get());
     SetEvent(session_->request.get());
     HANDLE events[]{session_->parked.get(), session_->process.get()};
-    return WaitForMultipleObjects(2, events, FALSE, timeout_ms) == WAIT_OBJECT_0;
+    const DWORD wait = WaitForMultipleObjects(2, events, FALSE, timeout_ms);
+    if (wait == WAIT_OBJECT_0) {
+        const LONG result = InterlockedCompareExchange(&session_->shared->park_result, 0, 0);
+        if (!result) return true;
+        release_barrier();
+        detail = std::format("park_barrier {} result={}", result == 1 ? "drain_failed" : "gate_timeout", result);
+        return false;
+    }
+    const DWORD error = wait == WAIT_FAILED ? GetLastError() : 0;
+    release_barrier();
+    const auto reason = wait == WAIT_TIMEOUT ? "timeout" : wait == WAIT_OBJECT_0 + 1 ? "target_exited" : "error";
+    detail = std::format("park_barrier wait={} result={:#x} err={}", reason, wait, error);
+    log_line("savestate", std::format("pid={} {}", session_->pid, detail));
+    return false;
 }
 
 void SnapshotEngine::release_barrier() {
     if (!session_) return;
     ResetEvent(session_->request.get());
-    SetEvent(session_->go.get());
+    ResetEvent(session_->ev_park_wake.get());
+    InterlockedExchange(&session_->shared->park_threads, 0);
 }
 
 SnapshotEngine::OperationResult SnapshotEngine::save(std::size_t slot, std::int64_t virtual_qpc,
-                                                      std::uint64_t cs_list_rva, std::uint64_t cs_debug_slist_rva,
-                                                      std::uint64_t sys_heap_base, std::uint64_t sys_heap_size) {
-    if (!session_ || slot >= slot_count || !cs_list_rva || !cs_debug_slist_rva || !sys_heap_base || !sys_heap_size)
-        return {.error = ErrorCode::savestate_failed};
+                                                      std::int64_t audio_virtual_qpc,
+                                                      std::uint64_t cs_list_rva) {
+    const auto failure = [&](std::string_view stage, ErrorCode code, std::string message) -> OperationResult {
+        log_line("savestate", std::format("save failed pid={} slot={} stage={} error={} detail={}",
+                 session_ ? session_->pid : 0, slot + 1, stage, to_string(code), message));
+        return {.error = code, .detail = std::move(message)};
+    };
+    if (!session_ || slot >= slot_count || !cs_list_rva)
+        return failure("validate", ErrorCode::savestate_failed,
+                       std::format("session={} slot={} cs_list={:#x}", session_ != nullptr, slot + 1, cs_list_rva));
+    if (session_->commit_failed)
+        return failure("validate", ErrorCode::savestate_commit_failed, "load another slot or terminate the target");
     const auto start = std::chrono::steady_clock::now();
     auto snapshot = std::make_unique<Snapshot>();
     snapshot->virtual_qpc = virtual_qpc;
+    snapshot->audio_virtual_qpc = audio_virtual_qpc;
     snapshot->cs_list_rva = cs_list_rva;
-    snapshot->cs_debug_slist_rva = cs_debug_slist_rva;
-    snapshot->sys_heap_base = sys_heap_base;
-    snapshot->sys_heap_size = sys_heap_size;
     SuspendedThreads suspended;
-    if (!take_snapshot(session_->process.get(), session_->pid, suspended, *snapshot))
-        return {.error = ErrorCode::savestate_failed};
+    snapshot->target_is_wow64 = is_wow64_target(session_->process.get());
+    std::vector<ModuleRange> mods;
+    ErrorCode error{};
+    std::string detail;
+    if (!suspend_at_safepoint(session_->process.get(), session_->pid, session_->shared,
+                              cs_list_rva, snapshot->target_is_wow64, suspended, mods, error, detail))
+        return failure("suspend", error, std::move(detail));
+    error = check_health_gate(session_->shared);
+    if (error != ErrorCode::ok)
+        return failure("health", error, health_detail(session_->shared));
+    if (!take_snapshot(session_->process.get(), session_->shared, suspended, mods, *snapshot, detail))
+        return failure("capture", ErrorCode::savestate_failed, std::move(detail));
     SYSTEMTIME now{};
     GetLocalTime(&now);
     const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
@@ -995,11 +1637,19 @@ SnapshotEngine::OperationResult SnapshotEngine::save(std::size_t slot, std::int6
     snapshot->info = {slot, true, size_mb, elapsed.count(),
                       std::format("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", now.wYear, now.wMonth, now.wDay,
                                   now.wHour, now.wMinute, now.wSecond)};
-    if (!session_->publish_pinned_va(slot, snapshot.get())) return {.error = ErrorCode::savestate_failed};
+    if (!session_->publish_pin_entries(slot, snapshot.get(), detail))
+        return failure("publish", ErrorCode::savestate_pin_full, std::move(detail));
     session_->slots[slot].swap(snapshot);
-    suspended.resume();
+    compact_alloc_entries(session_->shared);
+    compact_thread_domains(session_->shared, suspended);
+    session_->slots[slot]->info.last_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     const auto& info = session_->slots[slot]->info;
-    log_line("savestate", std::format("save {}: {:.1f} MB, {:.0f} ms", slot + 1, info.size_mb, info.last_ms));
+    const auto pin_count = InterlockedCompareExchange(&session_->shared->pin_count, 0, 0);
+    const auto alloc_count = InterlockedCompareExchange(&session_->shared->alloc_live_count, 0, 0);
+    suspended.resume();
+    log_line("savestate", std::format("save {}: {:.1f} MB, {:.0f} ms, pins={}, allocs={}, health_flags={:#x}",
+               slot + 1, info.size_mb, info.last_ms, pin_count, alloc_count, health_flags()));
     return {true, ErrorCode::ok, virtual_qpc, info.size_mb, info.last_ms, info.saved_at};
 }
 
@@ -1008,24 +1658,82 @@ SnapshotEngine::OperationResult SnapshotEngine::load(std::size_t slot) {
     auto& snapshot = *session_->slots[slot];
     const auto start = std::chrono::steady_clock::now();
     std::string first_error;
-    const auto ok = load_snapshot(session_->process.get(), session_->pid, snapshot, first_error);
-    auto& info = snapshot.info;
-    info.last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    auto message = std::format("load {}: {}, {:.1f} MB, {:.0f} ms", slot + 1,
-                               ok ? "ok" : "partial", info.size_mb, info.last_ms);
-    if (!ok && !first_error.empty()) message += std::format(", first={}", first_error);
-    log_line("savestate", message);
-    return {ok, ok ? ErrorCode::ok : ErrorCode::savestate_failed, snapshot.virtual_qpc,
-            info.size_mb, info.last_ms, info.saved_at};
+    ErrorCode error{};
+    bool commit_started{};
+    std::vector<ModuleRange> mods;
+    std::unique_ptr<SuspendedThreads> local_suspended;
+    SuspendedThreads* suspended{};
+    const bool was_commit_failed = session_->commit_failed;
+    bool safe_to_load{};
+    if (was_commit_failed) {
+        suspended = session_->held_suspended.get();
+        if (suspended) {
+            mods = enum_modules(session_->process.get());
+            HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            const auto q_thr = std::bit_cast<NtQueryInformationThreadFn>(GetProcAddress(ntdll, "NtQueryInformationThread"));
+            safe_to_load = !mods.empty() &&
+                collect_ownership(session_->process.get(), *suspended, session_->shared, mods, q_thr,
+                                  snapshot.target_is_wow64, {&first_error});
+        }
+        if (!suspended || mods.empty()) {
+            error = ErrorCode::savestate_failed;
+            first_error = "held suspended state is unavailable";
+        } else if (!safe_to_load) {
+            error = ErrorCode::savestate_failed;
+        }
+    } else {
+        // Allocate the owner before commit so retaining a failed load cannot allocate.
+        local_suspended = std::make_unique<SuspendedThreads>();
+        suspended = local_suspended.get();
+        safe_to_load = suspend_at_safepoint(session_->process.get(), session_->pid, session_->shared,
+                                            snapshot.cs_list_rva, snapshot.target_is_wow64, *suspended,
+                                            mods, error, first_error);
+    }
+    const auto hold_failed_commit = [&] {
+        if (local_suspended) session_->held_suspended = std::move(local_suspended);
+        session_->commit_failed = true;
+    };
+    try {
+        const bool ok = safe_to_load &&
+            load_snapshot(session_->process.get(), session_->pid, slot, snapshot, session_->shared,
+                          *suspended, mods, first_error, error, commit_started);
+        auto& info = snapshot.info;
+        info.last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        OperationResult result{ok, ok ? ErrorCode::ok : error, snapshot.virtual_qpc,
+                               info.size_mb, info.last_ms, info.saved_at, std::move(first_error)};
+        auto message = std::format("load {}: {}, {:.1f} MB, {:.0f} ms health_flags={:#x}", slot + 1,
+                                   ok ? "ok" : (commit_started ? "commit-failed" : "failed"),
+                                   info.size_mb, info.last_ms, health_flags());
+        if (!ok && !result.detail.empty()) message += std::format(", first={}", result.detail);
+        log_line("savestate", message);
+        if (!ok && commit_started) {
+            hold_failed_commit();
+        } else if (ok) {
+            session_->shared->pending_audio_qpc = snapshot.audio_virtual_qpc;
+            InterlockedExchange(&session_->shared->pending_audio_restore, 1);
+            // Resume IPC now. Rollback threads still spin until HookClient releases the barrier.
+            suspended->resume();
+            session_->held_suspended.reset();
+            session_->commit_failed = false;
+        }
+        return result;
+    } catch (const std::bad_alloc&) {
+        if (commit_started) hold_failed_commit();
+        return {.error = commit_started ? ErrorCode::savestate_commit_failed : ErrorCode::savestate_failed,
+                .detail = "out of memory"};
+    }
 }
 
 bool SnapshotEngine::clear_slot(std::size_t slot) {
     if (!session_ || slot >= slot_count) return false;
     if (!session_->slots[slot]) return true;
-    SuspendedThreads threads;
-    if (!threads.suspend(session_->pid) || !session_->publish_pinned_va(slot, nullptr)) return false;
-    threads.resume();
+    SuspendedThreads local_suspended;
+    auto* suspended = session_->commit_failed ? session_->held_suspended.get() : &local_suspended;
+    if (!suspended || (!session_->commit_failed && !local_suspended.suspend(session_->pid))) return false;
+    std::string detail;
+    if (!session_->publish_pin_entries(slot, nullptr, detail)) return false;
     session_->slots[slot].reset();
+    if (!session_->commit_failed) local_suspended.resume();
     return true;
 }
 
@@ -1034,5 +1742,25 @@ std::array<SnapshotEngine::SlotInfo, SnapshotEngine::slot_count> SnapshotEngine:
     for (std::size_t i = 0; i < info.size(); ++i)
         info[i] = session_ && session_->slots[i] ? session_->slots[i]->info : SlotInfo{.index = i};
     return info;
+}
+
+std::uint32_t SnapshotEngine::health_flags() const {
+    return session_ ? shared_get_health_flags(session_->shared) : 0;
+}
+
+std::uint64_t SnapshotEngine::sys_heap_peak_bytes() const { return 0; }
+
+bool SnapshotEngine::has_commit_failure() const {
+    return session_ && session_->commit_failed;
+}
+
+bool SnapshotEngine::terminate_target() {
+    if (!session_ || !TerminateProcess(session_->process.get(), ERROR_PROCESS_ABORTED)) return false;
+    if (session_->held_suspended) {
+        session_->held_suspended->abandon();
+        session_->held_suspended.reset();
+    }
+    session_->commit_failed = false;
+    return true;
 }
 } // namespace timetransle::controller

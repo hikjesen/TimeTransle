@@ -3,7 +3,6 @@
 #include "timetransle/shared/process_util.hpp"
 #include "timetransle/shared/win_handle.hpp"
 
-#include <sddl.h>
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -60,16 +59,12 @@ std::string response(HANDLE output) {
 UniqueHandle attach_target(DWORD pid, std::wstring_view arch, int session) {
     const auto name = L"\\\\.\\pipe\\TimeTransle-e2e-" + std::to_wstring(pid) +
                       L"-" + std::to_wstring(session);
-    PSECURITY_DESCRIPTOR descriptor{};
-    CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        L"D:(A;;GA;;;AU)S:(ML;;NW;;;LW)", SDDL_REVISION_1, &descriptor, nullptr));
-    SECURITY_ATTRIBUTES security{sizeof(security), descriptor, FALSE};
+    // The test child uses our token, including any sandbox restrictions.
     UniqueHandle pipe(CreateNamedPipeW(
         name.c_str(),
         PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
         PIPE_TYPE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
-        1, 4096, 4096, 0, &security));
-    LocalFree(descriptor);
+        1, 4096, 4096, 0, nullptr));
     CHECK(pipe.valid());
 
     const auto dir = self_dir();
@@ -99,13 +94,14 @@ UniqueHandle attach_target(DWORD pid, std::wstring_view arch, int session) {
     return pipe;
 }
 
-void command(HANDLE pipe, CommandOp op, double value = 0, DWORD flag = 0) {
+StatusPacket command(HANDLE pipe, CommandOp op, double value = 0, DWORD flag = 0) {
     const CommandPacket request{ipc_magic, op, flag, 0, value};
     StatusPacket reply{};
     CHECK(pipe_write_exact(pipe, &request, sizeof(request)));
     CHECK(available(pipe, sizeof(reply), 3000));
     CHECK(pipe_read_exact(pipe, &reply, sizeof(reply)));
     CHECK(reply.magic == ipc_magic && reply.error == ErrorCode::ok);
+    return reply;
 }
 
 struct Sample { std::int64_t qpc, tick, ft, frequency; };
@@ -175,22 +171,26 @@ int wmain(int argc, wchar_t** argv) {
         check_delta(a, b, low * wall, high * wall);
     };
 
-    command(pipe.get(), CommandOp::set_speed, 4);
+    const auto fast = command(pipe.get(), CommandOp::set_speed, 4);
     check_rate(2.5, 5.5);
 
-    command(pipe.get(), CommandOp::set_sleep_scaling, 0, 1);
+    const auto scaled = command(pipe.get(), CommandOp::set_sleep_scaling, 0, 1);
+    const auto audio_ticks = scaled.audio_virtual_qpc - fast.audio_virtual_qpc;
+    const auto game_ticks = scaled.virtual_qpc - fast.virtual_qpc;
+    CHECK(audio_ticks > 0 && game_ticks > 3 * audio_ticks && game_ticks < 5 * audio_ticks);
     const auto start = Wall::now();
     send(in, "S");
     CHECK(response(out) == "D");
     CHECK(elapsed_ms(start) < 130);
 
-    command(pipe.get(), CommandOp::set_paused, 0, 1);
+    const auto paused = command(pipe.get(), CommandOp::set_paused, 0, 1);
     const auto frozen = sample(in, out);
     Sleep(60);
     check_delta(frozen, sample(in, out), 0, 0);
     send(in, "S");
     CHECK(!available(out, 1, 50));
-    command(pipe.get(), CommandOp::step_ms, 100);
+    const auto stepped = command(pipe.get(), CommandOp::step_ms, 100);
+    CHECK(stepped.audio_virtual_qpc == paused.audio_virtual_qpc);
     CHECK(response(out) == "D");
     check_delta(frozen, sample(in, out), 99, 101);
 
